@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <defs>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="1" stdDeviation="1" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+  <!-- Cloud -->
+  <path d="M35 18a9.5 9.5 0 0 0-18.4-2.5A11 11 0 0 0 7 26a11 11 0 0 0 11 11h17a10 10 0 0 0 0-20c-.5 0-1.1.1-1.6.2A9.5 9.5 0 0 0 35 18z"
+        fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5" filter="url(#shadow)"/>
+  <!-- Green status circle -->
+  <circle cx="34" cy="34" r="11" fill="#16A34A" stroke="#0F172A" stroke-width="2"/>
+  <!-- White checkmark -->
+  <path d="M28.5 34l3.5 4 7.5-8" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

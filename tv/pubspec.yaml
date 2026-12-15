@@ -1,0 +1,30 @@
+name: cucu_drive_tv
+description: "CucuDrive TV: visor de fotos, vídeos y presentaciones de Google Drive para Android TV."
+publish_to: 'none'
+version: 1.1.4+15
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.1.0
+  crypto: ^3.0.3
+  ed25519_edwards: ^0.3.1
+  http: ^1.1.0
+  path: ^1.9.0
+  path_provider: ^2.1.6
+  qr_flutter: ^4.1.0
+  video_player: ^2.9.2
+  wakelock_plus: ^1.2.8
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icon.png

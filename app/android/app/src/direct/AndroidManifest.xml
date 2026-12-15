@@ -1,0 +1,3 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Los permisos completos ya están declarados en src/main/AndroidManifest.xml -->
+</manifest>

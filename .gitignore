@@ -1,0 +1,39 @@
+# Build & packaging outputs
+dist/
+build/
+coverage/
+*.deb
+*.rpm
+*.apk
+*.aab
+*.bundle
+
+# Flutter / Dart / Gradle
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.gradle/
+.kotlin/
+local.properties
+
+# Secrets & signing keys
+key.properties
+client_secret_*.json
+*sesion*.json
+*.jks
+*.keystore
+*.p12
+*.pem
+.env
+.env.local
+
+# IDE & OS
+.idea/
+.vscode/
+*.iml
+__pycache__/
+*.pyc
+.DS_Store
+*.swp
+*.log
+Captura*.png
