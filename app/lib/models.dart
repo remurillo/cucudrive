@@ -1,7 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 /// Versión actual de la aplicación CucuDrive (inyectable mediante --dart-define=APP_VERSION=x.y.z).
-const String appVersion = String.fromEnvironment('APP_VERSION', defaultValue: '1.6.4');
+const String appVersion = String.fromEnvironment('APP_VERSION', defaultValue: '1.6.6');
 
 /// CucuDrive se distribuye en una única edición sin credenciales OAuth incrustadas:
 /// cada usuario importa su propio `credentials.json` gratuito de Google Cloud

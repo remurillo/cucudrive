@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -13,6 +14,7 @@ import '../sync_engine.dart';
 import '../theme.dart';
 import '../widgets.dart';
 import '../window_bar.dart';
+import 'drive_trash_ui.dart';
 import 'help_dialog.dart';
 import 'licenses_screen.dart';
 import 'update_ui.dart';
@@ -221,6 +223,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
   StartMode _autostartMode = Autostart.mode;
   _SettingsTab _tab = _SettingsTab.sync;
   final ScrollController _scrollController = ScrollController();
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(s.refreshLocalTrashStats());
+  }
 
   @override
   void dispose() {
@@ -623,6 +631,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
       await Process.start(
         'xdg-open',
         [s.supportDir.path],
+        mode: ProcessStartMode.detached,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _openLocalTrashDirectoryOnLinux() async {
+    try {
+      final dir = s.localTrashDir;
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      await Process.start(
+        'xdg-open',
+        [dir.path],
         mode: ProcessStartMode.detached,
       );
     } catch (_) {}
@@ -1214,6 +1236,126 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                   ],
                 ),
+                if (!_isAndroid || !s.uploadOnlyMode || s.localTrashBytes > 0 || s.localTrashFileCount > 0)
+                  SectionCard(
+                    title: tr('settings.local_trash_section'),
+                    subtitle: tr('settings.local_trash_subtitle'),
+                    children: [
+                      ResponsiveActionTile(
+                        leading: Icon(
+                          Icons.folder_delete_outlined,
+                          color: (s.localTrashBytes > 0 || s.localTrashFileCount > 0)
+                              ? cucuBeak
+                              : scheme.primary,
+                        ),
+                        title: Text(tr('settings.local_trash_space_title')),
+                        subtitle: Text(
+                          '${(s.localTrashBytes > 0 || s.localTrashFileCount > 0) ? '${formatBytes(s.localTrashBytes)} (${s.localTrashFileCount} ${CucuI18n.instance.isSpanish ? (s.localTrashFileCount == 1 ? 'archivo' : 'archivos') : (s.localTrashFileCount == 1 ? 'file' : 'files')})' : tr('settings.local_trash_empty_label')}\n${s.localTrashDir.path}',
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        action: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Tooltip(
+                              message: tr('settings.local_trash_refresh_tooltip'),
+                              child: IconButton(
+                                visualDensity: VisualDensity.compact,
+                                onPressed: s.isEmptyingLocalTrash
+                                    ? null
+                                    : () => s.refreshLocalTrashStats(),
+                                icon: const Icon(Icons.refresh_rounded, size: 19),
+                              ),
+                            ),
+                            if (!_isAndroid && Platform.isLinux)
+                              OutlinedButton.icon(
+                                onPressed: _openLocalTrashDirectoryOnLinux,
+                                icon: const Icon(Icons.folder_open_rounded, size: 16),
+                                label: Text(tr('settings.local_trash_open_folder')),
+                              ),
+                            OutlinedButton.icon(
+                              onPressed: (s.isEmptyingLocalTrash ||
+                                      (s.localTrashBytes == 0 && s.localTrashFileCount == 0))
+                                  ? null
+                                  : () => showEmptyLocalTrashDialog(context, s),
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: scheme.error,
+                              ),
+                              icon: s.isEmptyingLocalTrash
+                                  ? const SizedBox(
+                                      width: 14,
+                                      height: 14,
+                                      child: CircularProgressIndicator(strokeWidth: 1.8),
+                                    )
+                                  : const Icon(Icons.delete_forever_rounded, size: 16),
+                              label: Text(tr('settings.local_trash_empty_btn')),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const Divider(height: 1, indent: 16, endIndent: 16),
+                      ResponsiveActionTile(
+                        leading: Icon(Icons.auto_delete_outlined, color: scheme.primary),
+                        title: Text(tr('settings.local_trash_auto_title')),
+                        subtitle: Text(
+                          s.localTrashRetentionDays <= 0
+                              ? tr('settings.local_trash_auto_off_desc')
+                              : tr('settings.local_trash_auto_days_desc', {
+                                  'days': s.localTrashRetentionDays,
+                                }),
+                        ),
+                        action: Builder(
+                          builder: (ctx) {
+                            final isCompactDrop = MediaQuery.sizeOf(ctx).width < 600;
+                            const presets = [0, 7, 15, 30, 60, 90];
+                            final currentVal = s.localTrashRetentionDays;
+                            final values = <int>[
+                              ...presets,
+                              if (!presets.contains(currentVal)) currentVal,
+                            ]..sort();
+                            return DropdownButton<int>(
+                              value: currentVal,
+                              underline: const SizedBox.shrink(),
+                              isDense: true,
+                              isExpanded: isCompactDrop,
+                              onChanged: (val) async {
+                                if (val == null) return;
+                                final res = await s.setLocalTrashRetentionDays(val);
+                                if (context.mounted && res.deletedFiles > 0) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        tr('settings.local_trash_auto_cleaned_snack', {
+                                          'count': res.deletedFiles,
+                                          'size': formatBytes(res.freedBytes),
+                                        }),
+                                      ),
+                                    ),
+                                  );
+                                }
+                              },
+                              items: [
+                                for (final d in values)
+                                  DropdownMenuItem<int>(
+                                    value: d,
+                                    child: Text(
+                                      d == 0
+                                          ? tr('settings.local_trash_opt_off')
+                                          : (d == 30
+                                              ? tr('settings.local_trash_opt_days_rec', {'days': d})
+                                              : tr('settings.local_trash_opt_days', {'days': d})),
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                              ],
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
                       ],
                       if (_tab == _SettingsTab.system) ...[
                 if (!_isAndroid && Platform.isLinux)

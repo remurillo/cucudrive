@@ -362,7 +362,7 @@ class _HelpScreenState extends State<HelpScreen> {
         'Si se detecta el borrado de más de 500 archivos de golpe, o si la carpeta local/remota aparece vacía por error, el escudo bloquea la operación automáticamente.',
         'Evaluación separada: Distingue el borrado de carpetas vacías del borrado de archivos reales, para no bloquear limpiezas legítimas.',
         'Visor interactivo con 1 clic: Permite examinar todas las rutas bloqueadas y elegir si [Eliminar en Google Drive] o [Restaurar en este equipo].',
-        'Papelera de seguridad local: Los archivos eliminados en la nube se respaldan primero en ~/.local/share/cucudrive/papelera_local.',
+        'Papelera de seguridad local: Los archivos eliminados en la nube se respaldan primero en ~/.local/share/cucudrive/papelera_local. Puedes ver su tamaño y vaciarla abajo a la izquierda, o configurar su autoborrado automático en Ajustes → Sincronización.',
       ],
     ),
     _HelpTopic(

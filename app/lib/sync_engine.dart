@@ -244,6 +244,13 @@ class AppState extends ChangeNotifier {
   bool _isEmptyingDriveTrash = false;
   DateTime? _trashEmptiedAt;
   int _trashEmptiedPreviousBytes = 0;
+  int _localTrashBytes = 0;
+  int _localTrashFileCount = 0;
+  int _localTrashRetentionDays = 30;
+  bool _isEmptyingLocalTrash = false;
+  bool _isScanningLocalTrash = false;
+  bool _isPurgingLocalTrash = false;
+  DateTime? _lastLocalTrashCleanupAt;
 
   String get languageCode => _languageCode;
   bool get termsAccepted => _termsAccepted;
@@ -268,6 +275,11 @@ class AppState extends ChangeNotifier {
   int get storageTotalBytes => _storageTotalBytes;
   int get storageTrashBytes => _storageTrashBytes;
   bool get isEmptyingDriveTrash => _isEmptyingDriveTrash;
+  int get localTrashBytes => _localTrashBytes;
+  int get localTrashFileCount => _localTrashFileCount;
+  int get localTrashRetentionDays => _localTrashRetentionDays;
+  bool get isEmptyingLocalTrash => _isEmptyingLocalTrash;
+  Directory get localTrashDir => _localTrashDir;
 
   /// `true` durante unos segundos tras enviar el vaciado de papelera mientras Google Drive
   /// termina de recalcular asíncronamente `usageInDriveTrash` en sus servidores.
@@ -939,6 +951,12 @@ class AppState extends ChangeNotifier {
       await _seedInitialDemoData(syncDir);
     }
 
+    if (useSimulatedForTests) {
+      await _runLocalTrashMaintenanceOnStart();
+    } else {
+      unawaited(_runLocalTrashMaintenanceOnStart());
+    }
+
     if (enableBackgroundWatchers) {
       if (_syncEnabled) {
         _restartLocalWatcher();
@@ -1200,6 +1218,10 @@ class AppState extends ChangeNotifier {
       if (raw['storageTrashBytes'] is num) {
         _storageTrashBytes = (raw['storageTrashBytes'] as num).toInt();
       }
+      if (raw['localTrashRetentionDays'] is num) {
+        final loadedTrashDays = (raw['localTrashRetentionDays'] as num).toInt();
+        _localTrashRetentionDays = loadedTrashDays <= 0 ? 0 : loadedTrashDays.clamp(1, 3650);
+      }
       if (raw['oauthConfig'] is Map<String, dynamic>) {
         final loaded = OAuthClientConfig.fromJson(raw['oauthConfig'] as Map<String, dynamic>);
         if (loaded.isValid) {
@@ -1253,6 +1275,7 @@ class AppState extends ChangeNotifier {
         'storageUsedBytes': _storageUsedBytes,
         'storageTotalBytes': _storageTotalBytes,
         'storageTrashBytes': _storageTrashBytes,
+        'localTrashRetentionDays': _localTrashRetentionDays,
         'oauthConfig': _oauthConfig.toJson(),
         'oauthTokens': _oauthTokens?.toJson(),
       };
@@ -2395,6 +2418,229 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  /// Configura los días de retención antes del autoborrado de `papelera_local/`.
+  /// Un valor de `0` desactiva el autoborrado (solo vaciado manual).
+  /// Si se activa un límite en días, purga inmediatamente los archivos caducados.
+  Future<({int deletedFiles, int freedBytes})> setLocalTrashRetentionDays(int days) async {
+    final clean = days <= 0 ? 0 : days.clamp(1, 3650);
+    final changed = _localTrashRetentionDays != clean;
+    if (changed) {
+      _localTrashRetentionDays = clean;
+      _saveSettings();
+      notifyListeners();
+    }
+    if (_localTrashRetentionDays > 0) {
+      return purgeExpiredLocalTrash(force: true);
+    }
+    if (changed) {
+      await refreshLocalTrashStats();
+    }
+    return (deletedFiles: 0, freedBytes: 0);
+  }
+
+  Future<void> _runLocalTrashMaintenanceOnStart() async {
+    if (_localTrashRetentionDays > 0) {
+      await purgeExpiredLocalTrash(force: true);
+    } else {
+      await refreshLocalTrashStats();
+    }
+  }
+
+  /// Mueve de forma segura un archivo local a `papelera_local/`, actualizando su fecha de modificación
+  /// al momento actual para que el contador de autoborrado cuente desde su entrada en la papelera.
+  Future<void> _moveFileToLocalTrash(
+    File localFile,
+    String relativePath, {
+    bool refreshStats = true,
+  }) async {
+    final trashTarget = File(p.joinAll([_localTrashDir.path, ...relativePath.split('/')]));
+    await trashTarget.parent.create(recursive: true);
+    var moved = false;
+    try {
+      if (await trashTarget.exists()) await trashTarget.delete();
+      await localFile.rename(trashTarget.path);
+      moved = true;
+    } catch (_) {
+      try {
+        await localFile.copy(trashTarget.path);
+        await localFile.delete();
+        moved = true;
+      } catch (_) {}
+    }
+    if (moved) {
+      try {
+        await trashTarget.setLastModified(DateTime.now());
+      } catch (_) {}
+      if (refreshStats) {
+        await refreshLocalTrashStats(notify: false);
+      }
+    }
+  }
+
+  /// Recalcula el tamaño ocupado y número de archivos en `papelera_local/`.
+  Future<int> refreshLocalTrashStats({bool notify = true}) async {
+    if (_isScanningLocalTrash) return _localTrashBytes;
+    _isScanningLocalTrash = true;
+    try {
+      var totalBytes = 0;
+      var totalFiles = 0;
+      if (await _localTrashDir.exists()) {
+        await for (final entity in _localTrashDir.list(recursive: true, followLinks: false)) {
+          if (entity is File) {
+            try {
+              final stat = await entity.stat();
+              if (stat.type == FileSystemEntityType.file) {
+                totalBytes += stat.size;
+                totalFiles++;
+              }
+            } catch (_) {}
+          }
+        }
+      }
+      final changed = totalBytes != _localTrashBytes || totalFiles != _localTrashFileCount;
+      _localTrashBytes = totalBytes;
+      _localTrashFileCount = totalFiles;
+      if (notify && changed) {
+        notifyListeners();
+      }
+      return _localTrashBytes;
+    } catch (_) {
+      return _localTrashBytes;
+    } finally {
+      _isScanningLocalTrash = false;
+    }
+  }
+
+  /// Elimina automáticamente los archivos de `papelera_local/` cuya antigüedad supere
+  /// `_localTrashRetentionDays` días y limpia subcarpetas vacías.
+  Future<({int deletedFiles, int freedBytes})> purgeExpiredLocalTrash({
+    bool force = false,
+    DateTime? now,
+  }) async {
+    if (_localTrashRetentionDays <= 0) {
+      if (force) await refreshLocalTrashStats();
+      return (deletedFiles: 0, freedBytes: 0);
+    }
+    if (_isEmptyingLocalTrash || _isPurgingLocalTrash) {
+      return (deletedFiles: 0, freedBytes: 0);
+    }
+    final currentNow = now ?? DateTime.now();
+    if (!force &&
+        _lastLocalTrashCleanupAt != null &&
+        currentNow.difference(_lastLocalTrashCleanupAt!) < const Duration(hours: 6)) {
+      return (deletedFiles: 0, freedBytes: 0);
+    }
+    _isPurgingLocalTrash = true;
+    try {
+      _lastLocalTrashCleanupAt = currentNow;
+      if (!await _localTrashDir.exists()) {
+        final changed = _localTrashBytes != 0 || _localTrashFileCount != 0;
+        _localTrashBytes = 0;
+        _localTrashFileCount = 0;
+        if (changed) notifyListeners();
+        return (deletedFiles: 0, freedBytes: 0);
+      }
+
+      final cutoff = currentNow.subtract(Duration(days: _localTrashRetentionDays));
+      var deletedFiles = 0;
+      var freedBytes = 0;
+      var remainingFiles = 0;
+      var remainingBytes = 0;
+      final subDirs = <Directory>[];
+
+      await for (final entity in _localTrashDir.list(recursive: true, followLinks: false)) {
+        if (entity is Directory) {
+          subDirs.add(entity);
+        } else if (entity is File) {
+          try {
+            final stat = await entity.stat();
+            if (stat.type != FileSystemEntityType.file) continue;
+            if (stat.modified.isBefore(cutoff)) {
+              try {
+                await entity.delete();
+                deletedFiles++;
+                freedBytes += stat.size;
+              } catch (_) {
+                remainingFiles++;
+                remainingBytes += stat.size;
+              }
+            } else {
+              remainingFiles++;
+              remainingBytes += stat.size;
+            }
+          } catch (_) {}
+        }
+      }
+
+      // Eliminar subcarpetas vacías de hojas hacia raíz
+      subDirs.sort((a, b) => b.path.length.compareTo(a.path.length));
+      for (final dir in subDirs) {
+        try {
+          if (await dir.exists() && await dir.list(followLinks: false).isEmpty) {
+            await dir.delete();
+          }
+        } catch (_) {}
+      }
+
+      final changed = remainingBytes != _localTrashBytes || remainingFiles != _localTrashFileCount;
+      _localTrashBytes = remainingBytes;
+      _localTrashFileCount = remainingFiles;
+      if (deletedFiles > 0) {
+        _log(
+          '[PAPELERA LOCAL] Autoborrado (> $_localTrashRetentionDays días): '
+          '$deletedFiles archivos eliminados ($freedBytes B liberados).',
+        );
+      }
+      if (deletedFiles > 0 || changed) {
+        notifyListeners();
+      }
+      return (deletedFiles: deletedFiles, freedBytes: freedBytes);
+    } catch (_) {
+      return (deletedFiles: 0, freedBytes: 0);
+    } finally {
+      _isPurgingLocalTrash = false;
+    }
+  }
+
+  /// Vacía permanentemente todo el contenido de `papelera_local/` y devuelve los bytes liberados.
+  Future<int> emptyLocalTrash() async {
+    if (_isEmptyingLocalTrash) return 0;
+    _isEmptyingLocalTrash = true;
+    notifyListeners();
+    try {
+      var beforeBytes = 0;
+      var beforeFiles = 0;
+      if (await _localTrashDir.exists()) {
+        await for (final entity in _localTrashDir.list(recursive: true, followLinks: false)) {
+          if (entity is File) {
+            try {
+              final stat = await entity.stat();
+              if (stat.type == FileSystemEntityType.file) {
+                beforeBytes += stat.size;
+                beforeFiles++;
+              }
+            } catch (_) {}
+          }
+        }
+        await for (final child in _localTrashDir.list(followLinks: false)) {
+          try {
+            await child.delete(recursive: true);
+          } catch (_) {}
+        }
+      }
+      await refreshLocalTrashStats(notify: false);
+      final freed = beforeBytes > _localTrashBytes ? beforeBytes - _localTrashBytes : 0;
+      final deletedCount = beforeFiles > _localTrashFileCount ? beforeFiles - _localTrashFileCount : 0;
+      _log(
+        '[PAPELERA LOCAL] Vaciada manualmente: $deletedCount archivos eliminados ($freed B liberados).',
+      );
+      return freed;
+    } finally {
+      _isEmptyingLocalTrash = false;
+      notifyListeners();
+    }
+  }
+
   void togglePause() {
     if (!_syncEnabled) {
       unawaited(setSyncEnabled(true));
@@ -3308,6 +3554,9 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _executeCloudPoll() async {
+    if (_localTrashRetentionDays > 0) {
+      unawaited(purgeExpiredLocalTrash());
+    }
     if (!_syncEnabled || _isPaused || _isApplyingRemoteChanges || _isSessionExpired) return;
     final backend = _activeBackend;
     if (backend == null) return;
@@ -3449,6 +3698,7 @@ class AppState extends ChangeNotifier {
                   final childEntries = _entries.entries
                       .where((kv) => !kv.value.isFolder && kv.key.startsWith('$rel/'))
                       .toList();
+                  var movedAnyToLocalTrash = false;
                   for (final kv in childEntries) {
                     final childFile = File(p.joinAll([_localSyncPath, ...kv.key.split('/')]));
                     if (await childFile.exists()) {
@@ -3458,23 +3708,20 @@ class AppState extends ChangeNotifier {
                           : '';
                       if (syncedMd5.isNotEmpty && localMd5 == syncedMd5) {
                         _suppressInotifyForPath(kv.key);
-                        final trashTarget = File(p.joinAll([_localTrashDir.path, ...kv.key.split('/')]));
-                        await trashTarget.parent.create(recursive: true);
-                        try {
-                          if (await trashTarget.exists()) await trashTarget.delete();
-                          await childFile.rename(trashTarget.path);
-                        } catch (_) {
-                          try {
-                            await childFile.copy(trashTarget.path);
-                            await childFile.delete();
-                          } catch (_) {}
-                        }
+                        await _moveFileToLocalTrash(childFile, kv.key, refreshStats: false);
+                        movedAnyToLocalTrash = true;
                       } else {
                         // Hay cambios locales sin subir dentro de la carpeta borrada en Drive:
                         // delegar a sincronización completa para preservar el trabajo local.
+                        if (movedAnyToLocalTrash) {
+                          await refreshLocalTrashStats(notify: false);
+                        }
                         return false;
                       }
                     }
+                  }
+                  if (movedAnyToLocalTrash) {
+                    await refreshLocalTrashStats(notify: false);
                   }
                   // Eliminar subcarpetas vacías de hojas a raíz y la carpeta padre solo si quedó vacía
                   try {
@@ -3608,17 +3855,7 @@ class AppState extends ChangeNotifier {
                   }
                 }
                 _suppressInotifyForPath(rel);
-                final trashTarget = File(p.joinAll([_localTrashDir.path, ...rel.split('/')]));
-                await trashTarget.parent.create(recursive: true);
-                try {
-                  if (await trashTarget.exists()) await trashTarget.delete();
-                  await localFile.rename(trashTarget.path);
-                } catch (_) {
-                  try {
-                    await localFile.copy(trashTarget.path);
-                    await localFile.delete();
-                  } catch (_) {}
-                }
+                await _moveFileToLocalTrash(localFile, rel);
               }
             }
             _entries.remove(rel);
@@ -5997,21 +6234,8 @@ class AppState extends ChangeNotifier {
                   _recordRecentlyDeleted(relPath);
                   _suppressInotifyBriefly();
                   final localFile = File(p.joinAll([_localSyncPath, ...relPath.split('/')]));
-                  final trashTarget =
-                      File(p.joinAll([_localTrashDir.path, ...relPath.split('/')]));
-                  await trashTarget.parent.create(recursive: true);
                   if (await localFile.exists()) {
-                    try {
-                      if (await trashTarget.exists()) {
-                        await trashTarget.delete();
-                      }
-                      await localFile.rename(trashTarget.path);
-                    } catch (_) {
-                      try {
-                        await localFile.copy(trashTarget.path);
-                        await localFile.delete();
-                      } catch (_) {}
-                    }
+                    await _moveFileToLocalTrash(localFile, relPath, refreshStats: false);
                   }
                   nextEntries.remove(relPath);
                   _entries.remove(relPath);
@@ -6411,6 +6635,7 @@ class AppState extends ChangeNotifier {
         _storageTotalBytes = updatedAbout.totalBytes;
         _storageTrashBytes = updatedAbout.trashBytes;
       } catch (_) {}
+      await refreshLocalTrashStats(notify: false);
 
       final summaryParts = <String>[];
       if (skippedThisRun > 0 && !isBackground) {

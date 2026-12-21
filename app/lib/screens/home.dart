@@ -974,7 +974,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           borderRadius: BorderRadius.circular(16),
           onTap: () => _showIntegratedExplorerModal(initialFilter: _FileFilter.savedByHash),
           child: Container(
-            padding: const EdgeInsets.all(14),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 13),
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(16),
               border: Border.all(color: scheme.outlineVariant.withValues(alpha: 0.45)),
@@ -1021,8 +1021,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   tr('sidebar.quota_used', {'used': formatBytes(s.storageUsedBytes)}),
                   style: t.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
                 ),
-                if (s.connectionMode != ConnectionMode.unconfigured) ...[
+                if (s.connectionMode != ConnectionMode.unconfigured ||
+                    !_isAndroid ||
+                    s.localTrashBytes > 0 ||
+                    s.localTrashFileCount > 0) ...[
+                  const SizedBox(height: 8),
+                  Divider(
+                    height: 1,
+                    color: scheme.outlineVariant.withValues(alpha: 0.35),
+                  ),
                   const SizedBox(height: 6),
+                  Text(
+                    tr('sidebar.trash_section'),
+                    style: t.labelSmall?.copyWith(
+                      fontSize: 10,
+                      color: scheme.onSurfaceVariant,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.5,
+                    ),
+                  ),
+                ],
+                if (s.connectionMode != ConnectionMode.unconfigured) ...[
+                  const SizedBox(height: 5),
                   Row(
                     children: [
                       Icon(
@@ -1030,29 +1050,39 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         size: 13,
                         color: s.storageTrashBytes > 0 ? cucuBeak : scheme.onSurfaceVariant,
                       ),
-                      const SizedBox(width: 4),
+                      const SizedBox(width: 5),
                       Expanded(
-                        child: Text(
-                          s.isEmptyingDriveTrash || s.isDriveTrashReclaiming
-                              ? 'Papelera: vaciando…'
-                              : (s.storageTrashBytes > 0
-                                  ? 'Papelera: ${formatBytes(s.storageTrashBytes)}'
-                                  : 'Papelera: vacía'),
-                          style: t.labelSmall?.copyWith(
-                            color: (s.storageTrashBytes > 0 || s.isDriveTrashReclaiming)
-                                ? cucuBeak
-                                : scheme.onSurfaceVariant,
-                            fontWeight: (s.storageTrashBytes > 0 || s.isDriveTrashReclaiming)
-                                ? FontWeight.w700
-                                : FontWeight.normal,
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              s.isEmptyingDriveTrash || s.isDriveTrashReclaiming
+                                  ? tr('sidebar.drive_trash_emptying')
+                                  : (s.storageTrashBytes > 0
+                                      ? tr('sidebar.drive_trash_size', {
+                                          'size': formatBytes(s.storageTrashBytes),
+                                        })
+                                      : tr('sidebar.drive_trash_empty')),
+                              style: t.labelSmall?.copyWith(
+                                color: (s.storageTrashBytes > 0 || s.isDriveTrashReclaiming)
+                                    ? cucuBeak
+                                    : scheme.onSurfaceVariant,
+                                fontWeight: (s.storageTrashBytes > 0 || s.isDriveTrashReclaiming)
+                                    ? FontWeight.w700
+                                    : FontWeight.normal,
+                              ),
+                              maxLines: 1,
+                              softWrap: false,
+                            ),
                           ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                      if (s.storageTrashBytes > 0 && !s.isDriveTrashReclaiming)
+                      if (s.storageTrashBytes > 0 && !s.isDriveTrashReclaiming) ...[
+                        const SizedBox(width: 4),
                         Tooltip(
-                          message: 'Vaciar papelera de Google Drive',
+                          message: tr('sidebar.drive_trash_tooltip'),
                           child: InkWell(
                             borderRadius: BorderRadius.circular(6),
                             onTap: s.isEmptyingDriveTrash
@@ -1067,7 +1097,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                       child: CircularProgressIndicator(strokeWidth: 1.6),
                                     )
                                   : Text(
-                                      'Vaciar',
+                                      tr('sidebar.trash_empty_action'),
                                       style: t.labelSmall?.copyWith(
                                         color: scheme.error,
                                         fontWeight: FontWeight.w700,
@@ -1076,7 +1106,87 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                             ),
                           ),
                         ),
+                      ],
                     ],
+                  ),
+                ],
+                if (!_isAndroid || s.localTrashBytes > 0 || s.localTrashFileCount > 0) ...[
+                  const SizedBox(height: 5),
+                  Tooltip(
+                    message:
+                        '${s.localTrashDir.path}\n${s.localTrashRetentionDays > 0 ? tr('sidebar.local_trash_auto_days', {'days': s.localTrashRetentionDays}) : tr('sidebar.local_trash_auto_off')}',
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.folder_delete_outlined,
+                          size: 13,
+                          color: (s.localTrashBytes > 0 || s.localTrashFileCount > 0)
+                              ? cucuBeak
+                              : scheme.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 5),
+                        Expanded(
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                s.isEmptyingLocalTrash
+                                    ? tr('sidebar.local_trash_emptying')
+                                    : (s.localTrashBytes > 0 || s.localTrashFileCount > 0
+                                        ? tr('sidebar.local_trash_size', {
+                                            'size': formatBytes(s.localTrashBytes),
+                                          })
+                                        : tr('sidebar.local_trash_empty')),
+                                style: t.labelSmall?.copyWith(
+                                  color: (s.localTrashBytes > 0 ||
+                                          s.localTrashFileCount > 0 ||
+                                          s.isEmptyingLocalTrash)
+                                      ? cucuBeak
+                                      : scheme.onSurfaceVariant,
+                                  fontWeight: (s.localTrashBytes > 0 ||
+                                          s.localTrashFileCount > 0 ||
+                                          s.isEmptyingLocalTrash)
+                                      ? FontWeight.w700
+                                      : FontWeight.normal,
+                                ),
+                                maxLines: 1,
+                                softWrap: false,
+                              ),
+                            ),
+                          ),
+                        ),
+                        if (s.localTrashBytes > 0 || s.localTrashFileCount > 0) ...[
+                          const SizedBox(width: 4),
+                          Tooltip(
+                            message: tr('sidebar.local_trash_tooltip'),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(6),
+                              onTap: s.isEmptyingLocalTrash
+                                  ? null
+                                  : () => showEmptyLocalTrashDialog(context, s),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                                child: s.isEmptyingLocalTrash
+                                    ? const SizedBox(
+                                        width: 11,
+                                        height: 11,
+                                        child: CircularProgressIndicator(strokeWidth: 1.6),
+                                      )
+                                    : Text(
+                                        tr('sidebar.trash_empty_action'),
+                                        style: t.labelSmall?.copyWith(
+                                          color: scheme.error,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
                   ),
                 ],
               ],

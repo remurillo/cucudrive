@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../backup/backup_engine.dart';
+import '../i18n.dart';
 import '../sync_engine.dart';
 import '../theme.dart';
 import '../widgets.dart';
@@ -100,6 +101,121 @@ Future<void> showEmptyDriveTrashDialog(
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('No se pudo vaciar la papelera de Drive: $e')),
+      );
+    }
+  }
+}
+
+/// Abre un diálogo de confirmación antes de vaciar permanentemente la papelera local de seguridad
+/// (`~/.local/share/cucudrive/papelera_local/`).
+Future<void> showEmptyLocalTrashDialog(
+  BuildContext context,
+  AppState appState,
+) async {
+  if (appState.isEmptyingLocalTrash) return;
+
+  final trashBytes = appState.localTrashBytes;
+  final fileCount = appState.localTrashFileCount;
+  final fileWord = CucuI18n.instance.isSpanish
+      ? (fileCount == 1 ? 'archivo' : 'archivos')
+      : (fileCount == 1 ? 'file' : 'files');
+
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (ctx) {
+      final scheme = Theme.of(ctx).colorScheme;
+      final t = Theme.of(ctx).textTheme;
+      return AlertDialog(
+        title: Row(
+          children: [
+            Icon(Icons.folder_delete_outlined, color: scheme.error),
+            const SizedBox(width: 10),
+            Flexible(child: Text(tr('settings.local_trash_dialog_title'))),
+          ],
+        ),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 460),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                trashBytes > 0 || fileCount > 0
+                    ? tr('settings.local_trash_dialog_size', {
+                        'size': formatBytes(trashBytes),
+                        'count': fileCount,
+                        'fileWord': fileWord,
+                      })
+                    : tr('settings.local_trash_dialog_empty_msg'),
+                style: t.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: scheme.errorContainer.withValues(alpha: 0.4),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: scheme.error.withValues(alpha: 0.5)),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(Icons.info_outline_rounded, color: scheme.error, size: 19),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        tr('settings.local_trash_dialog_warning', {
+                          'path': appState.localTrashDir.path,
+                        }),
+                        style: t.bodySmall?.copyWith(color: scheme.onSurface),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text(tr('common.cancel')),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            style: FilledButton.styleFrom(backgroundColor: scheme.error),
+            icon: const Icon(Icons.delete_forever_rounded, size: 17),
+            label: Text(
+              trashBytes > 0
+                  ? tr('settings.local_trash_dialog_confirm', {'size': formatBytes(trashBytes)})
+                  : tr('sidebar.trash_empty_action'),
+            ),
+          ),
+        ],
+      );
+    },
+  );
+  if (confirmed != true || !context.mounted) return;
+
+  try {
+    final freed = await appState.emptyLocalTrash();
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            freed > 0
+                ? tr('settings.local_trash_dialog_freed_snack', {'size': formatBytes(freed)})
+                : tr('settings.local_trash_dialog_done_snack'),
+          ),
+        ),
+      );
+    }
+  } catch (e) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(tr('settings.local_trash_dialog_err_snack', {'error': '$e'})),
+        ),
       );
     }
   }
