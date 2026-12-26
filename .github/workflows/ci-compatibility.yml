@@ -85,20 +85,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: Debian 12 (Bookworm)
-            image: debian:12
-            pkg_ext: deb
-            canary: false
           - label: Debian 13 (Trixie)
             image: debian:13
             pkg_ext: deb
             canary: false
-          - label: Ubuntu 22.04 LTS (Jammy)
-            image: ubuntu:22.04
-            pkg_ext: deb
-            canary: false
           - label: Ubuntu 24.04 LTS (Noble)
             image: ubuntu:24.04
+            pkg_ext: deb
+            canary: false
+          - label: Ubuntu 26.04 LTS (Resolute)
+            image: ubuntu:26.04
             pkg_ext: deb
             canary: false
           - label: Fedora Latest

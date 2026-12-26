@@ -61,7 +61,9 @@ fi
 MISSING_LIBS=""
 while IFS= read -r target; do
   [[ -f "${target}" ]] || continue
-  LDD_OUT="$(ldd "${target}" 2>&1 || true)"
+  # libdartjni.so es un asset JNI opcional (solo JVM/Android), no usado en escritorio Linux
+  [[ "$(basename "${target}")" == "libdartjni.so" ]] && continue
+  LDD_OUT="$(LD_LIBRARY_PATH="/opt/cucu-drive/lib:${LD_LIBRARY_PATH:-}" ldd "${target}" 2>&1 || true)"
   if grep -q "not found" <<< "${LDD_OUT}"; then
     MISSING_LIBS+="${target}: $(grep "not found" <<< "${LDD_OUT}" | tr '\n' '; ') "
   fi
@@ -88,7 +90,7 @@ fi
 ICON_OK=1
 for f in \
   /usr/share/icons/hicolor/512x512/apps/cucu-drive.png \
-  /usr/share/icons/hicolor/24x24/apps/cucu-tray-ok-24.png \
+  /usr/share/icons/hicolor/24x24/apps/cucu-tray-ok.png \
   /usr/share/icons/hicolor/48x48/apps/cucu-tray-ok.png \
   /usr/share/icons/hicolor/scalable/emblems/emblem-cucudrive-ok.svg; do
   if [[ ! -f "${f}" ]]; then
