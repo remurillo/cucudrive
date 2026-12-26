@@ -13,6 +13,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GNU%20GPLv3-10b981.svg" alt="Licencia: GNU GPLv3" /></a>
   <a href="https://cucudrive.com"><img src="https://img.shields.io/badge/Web-cucudrive.com-38bdf8.svg" alt="Web oficial" /></a>
   <img src="https://img.shields.io/badge/Flutter-Linux%20%7C%20Android%20%7C%20Android%20TV-02569B.svg" alt="Flutter: Linux, Android, Android TV" />
+  <a href="https://github.com/remurillo/cucudrive/actions/workflows/ci-compatibility.yml"><img src="https://github.com/remurillo/cucudrive/actions/workflows/ci-compatibility.yml/badge.svg" alt="CI & Linux Compatibility" /></a>
 </p>
 
 <p align="center">

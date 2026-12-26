@@ -1,0 +1,136 @@
+name: CI & Linux Compatibility
+
+on:
+  schedule:
+    # Cada lunes a las 06:30 UTC verifica tests Flutter y compatibilidad de paquetes en distros Linux
+    - cron: '30 6 * * 1'
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  flutter-tests:
+    name: Flutter Analyze & Tests (app + tv)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Analyze & test CucuDrive (app)
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+
+      - name: Analyze & test CucuDrive TV (tv)
+        working-directory: tv
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+
+  build-linux-packages:
+    name: Build Linux .deb & .rpm
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Linux Flutter build & RPM dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev rpm
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build .deb and .rpm packages
+        run: |
+          chmod +x app/packaging/build-deb.sh app/packaging/build-rpm.sh
+          ./app/packaging/build-deb.sh
+          ./app/packaging/build-rpm.sh
+          ls -lh app/dist/cucu-drive-public*.deb app/dist/cucu-drive-public*.rpm
+
+      - name: Upload Linux packages for distro matrix
+        uses: actions/upload-artifact@v4
+        with:
+          name: cucudrive-linux-packages
+          path: |
+            app/dist/cucu-drive-public*.deb
+            app/dist/cucu-drive-public*.rpm
+          if-no-files-found: error
+          retention-days: 1
+
+  linux-distro-matrix:
+    name: Install Check (${{ matrix.label }})
+    needs: build-linux-packages
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.canary }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Debian 12 (Bookworm)
+            image: debian:12
+            pkg_ext: deb
+            canary: false
+          - label: Debian 13 (Trixie)
+            image: debian:13
+            pkg_ext: deb
+            canary: false
+          - label: Ubuntu 22.04 LTS (Jammy)
+            image: ubuntu:22.04
+            pkg_ext: deb
+            canary: false
+          - label: Ubuntu 24.04 LTS (Noble)
+            image: ubuntu:24.04
+            pkg_ext: deb
+            canary: false
+          - label: Fedora Latest
+            image: fedora:latest
+            pkg_ext: rpm
+            canary: false
+          - label: Debian Testing (Canary)
+            image: debian:testing
+            pkg_ext: deb
+            canary: true
+          - label: Fedora Rawhide (Canary)
+            image: fedora:rawhide
+            pkg_ext: rpm
+            canary: true
+
+    container:
+      image: ${{ matrix.image }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Download built Linux packages
+        uses: actions/download-artifact@v4
+        with:
+          name: cucudrive-linux-packages
+          path: /tmp/cucudrive-pkgs
+
+      - name: Verify package installation and runtime libraries
+        env:
+          DISTRO_LABEL: ${{ matrix.label }}
+        run: |
+          PKG="$(find /tmp/cucudrive-pkgs -maxdepth 2 -name "cucu-drive-public*.${{ matrix.pkg_ext }}" | head -n 1)"
+          test -n "${PKG}"
+          bash ./scripts/test-linux-pkg.sh "${PKG}"
