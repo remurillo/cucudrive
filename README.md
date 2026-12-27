@@ -5,7 +5,7 @@
 <h1 align="center">CucuDrive</h1>
 
 <p align="center">
-  <strong>Cliente Open Source de sincronización, backups cifrados y galería TV para Google Drive</strong><br />
+  <strong>Cliente Open Source de sincronización, bóveda cifrada, backups y galería TV para Google Drive</strong><br />
   <em>Linux (Ubuntu / Debian / Fedora), Android y Android TV — directo contra Google Drive API v3, sin servidores intermedios.</em>
 </p>
 
@@ -17,8 +17,45 @@
 </p>
 
 <p align="center">
-  <strong><a href="#español">Español</a></strong> · <strong><a href="#english">English</a></strong>
+  <strong><a href="#capturas-de-pantalla--screenshots">Capturas / Screenshots</a></strong> · <strong><a href="#español">Español</a></strong> · <strong><a href="#english">English</a></strong>
 </p>
+
+---
+
+## Capturas de pantalla / Screenshots
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/sync-desktop.png" alt="Sincronización en Linux" /><br />
+      <sub><strong>Sincronización / Sync</strong> — Linux (inotify + MD5 + CucuDriveCloud)</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/vault-desktop.png" alt="Bóveda cifrada zero-knowledge" /><br />
+      <sub><strong>Bóveda cifrada / Encrypted Vault</strong> — Zero-knowledge AES-256-GCM</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/backups-desktop.png" alt="Backups versionados AES-256 y SFTP" /><br />
+      <sub><strong>Backups</strong> — Incrementales FastCDC, AES-256 y SFTP/SSH</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/activity-desktop.png" alt="Actividad unificada" /><br />
+      <sub><strong>Actividad / Activity</strong> — Cronología unificada (Sync, Bóveda y Backups)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/tv-home.png" alt="CucuDrive en Android TV" /><br />
+      <sub><strong>CucuDrive TV</strong> — Android TV / Google TV con control remoto y PIN</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/mobile-compact.png" alt="CucuDrive en Android" width="210" /><br />
+      <sub><strong>Android</strong> — Subida automática de fotos/vídeos y Bóveda bajo demanda</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -36,6 +73,7 @@ Este repositorio incluye las dos aplicaciones oficiales del proyecto:
 ### Características principales
 
 * **Deduplicación inteligente por MD5 y caché local:** evita subidas y descargas duplicadas comparando hashes en streaming contra Google Drive API v3.
+* **Bóveda cifrada zero-knowledge (`AES-256-GCM`):** cifra en tu dispositivo tanto los nombres como el contenido de tus archivos; úsala como unidad virtual en Nautilus (0 B en claro al bloquear), carpeta local sincronizada o bajo demanda en Android.
 * **Vigilancia en tiempo real (`inotify`) en Linux:** soporte nativo para guardados atómicos (KeePassXC, LibreOffice, `rsync`), integración con la bandeja del sistema (Tray) y extensión opcional de insignias para GNOME Files / Nautilus (`GPL-2.0-or-later`).
 * **Backups versionados incrementales:** cifrado opcional `AES-256-GCM`, deduplicación por contenido (`FastCDC + SHA-256`), origen local o SFTP, y retención inteligente.
 * **Escudo contra borrado masivo (Circuit Breaker):** bloquea automáticamente borrados masivos accidentales en la nube y permite inspeccionar, confirmar o restaurar archivos en 1 clic.
@@ -94,6 +132,7 @@ This repository contains both official apps:
 ### Key Features
 
 * **Smart MD5 Deduplication & Persistent Cache:** Streams MD5 hashes against Google Drive API v3 to link identical files instantly without re-uploading or re-downloading.
+* **Zero-Knowledge Encrypted Vault (`AES-256-GCM`):** Encrypts both filenames and file contents locally before upload; use it as a virtual drive in Nautilus (zero plaintext on disk when locked), a synced local folder, or on demand on Android.
 * **Real-Time Linux Watching (`inotify`):** Native support for atomic saves (KeePassXC, LibreOffice, `rsync`), system tray integration, and an optional GNOME Files / Nautilus emblem extension (`GPL-2.0-or-later`).
 * **Encrypted Versioned Backups:** Optional `AES-256-GCM` encryption, content-defined chunking deduplication (`FastCDC + SHA-256`), local or SFTP sources, and configurable retention.
 * **Mass-Deletion Circuit Breaker:** Automatically blocks accidental bulk cloud deletions and provides an interactive diff viewer to inspect, confirm, or restore files in 1 click.
