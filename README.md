@@ -67,7 +67,7 @@ Este repositorio incluye las dos aplicaciones oficiales del proyecto:
 
 | Carpeta | Aplicación | Plataformas | Versión |
 | :--- | :--- | :--- | :--- |
-| [`app/`](app/) | **CucuDrive** — Sincronización inteligente, subida de cámara y backups cifrados | Linux (`.deb` / `.rpm`) y Android (`.apk` / `.aab`) | `1.6.6` |
+| [`app/`](app/) | **CucuDrive** — Sincronización inteligente, bóveda cifrada, cámara y backups | Linux (`.deb` / `.rpm`) y Android (`.apk` / `.aab`) | `1.6.7` |
 | [`tv/`](tv/) | **CucuDrive TV** — Visor de fotos, vídeos y presentaciones en salón con PIN | Android TV (`.apk`) y Linux | `1.1.4` |
 
 ### Características principales
@@ -106,6 +106,7 @@ flutter test
 * **[README de CucuDrive TV](tv/README.md)** — compilación y características de la app para televisor.
 * **[Arquitectura interna](docs/ARQUITECTURA.md)** — motor de sincronización, canales nativos y formatos de estado.
 * **[Guía de Google Cloud OAuth](docs/GUIA-GOOGLE-CLOUD-OAUTH.md)** — cómo crear tus credenciales gratuitas de Google Drive API.
+* **[Recuperación 100 % Offline (sin Google API)](docs/RECUPERACION-OFFLINE.md)** — cómo descifrar tu Bóveda y restaurar Backups AES-256 desde Google Takeout o una descarga manual, más la especificación abierta de los formatos.
 
 ### Licencia
 
@@ -126,7 +127,7 @@ This repository contains both official apps:
 
 | Directory | Application | Platforms | Version |
 | :--- | :--- | :--- | :--- |
-| [`app/`](app/) | **CucuDrive** — Smart sync, camera auto-upload & encrypted backups | Linux (`.deb` / `.rpm`) & Android (`.apk` / `.aab`) | `1.6.6` |
+| [`app/`](app/) | **CucuDrive** — Smart sync, encrypted vault, camera & backups | Linux (`.deb` / `.rpm`) & Android (`.apk` / `.aab`) | `1.6.7` |
 | [`tv/`](tv/) | **CucuDrive TV** — Living-room photo/video gallery & slideshows with PIN lock | Android TV (`.apk`) & Linux | `1.1.4` |
 
 ### Key Features

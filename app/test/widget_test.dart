@@ -715,12 +715,23 @@ void main() {
     await tester.tap(find.text('Ayuda').first);
     await tester.pumpAndSettle();
 
-    // Comprobar que la pantalla integrada de Ayuda está visible
+    // Comprobar que la pantalla integrada de Ayuda está visible (con tarjeta de recuperación offline)
     expect(find.text('Centro de Ayuda y Funciones'), findsOneWidget);
+    expect(find.text('Tus datos cifrados nunca quedan atrapados'), findsOneWidget);
     expect(find.text('¿Qué es CucuDrive y cómo funciona?'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('Deduplicación y Ahorro por Hash MD5'),
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
     expect(find.text('Deduplicación y Ahorro por Hash MD5'), findsOneWidget);
 
-    // Filtrar pulsando el chip "Sincronización"
+    // Volver arriba para pulsar el chip "Sincronización"
+    await tester.scrollUntilVisible(
+      find.widgetWithText(ChoiceChip, 'Sincronización'),
+      -250,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.tap(find.widgetWithText(ChoiceChip, 'Sincronización'));
     await tester.pumpAndSettle();
 

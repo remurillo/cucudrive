@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../i18n.dart';
 import '../models.dart';
 import '../theme.dart';
+import 'offline_recovery_dialogs.dart';
 
 /// Modelo de un tema de ayuda y funciones de CucuDrive.
 class _HelpTopic {
@@ -305,6 +306,34 @@ class _HelpScreenState extends State<HelpScreen> {
         'En Backups cifrados (FastCDC + SHA-256 + AES-256-GCM): Es normal preguntarse cómo se pueden deduplicar datos cifrados. CucuDrive corta el archivo en bloques y calcula su SHA-256 en tu propio PC ANTES de cifrarlo. Después consulta tu catálogo privado (catalog.json.gz, que también sube cifrado a Drive) para saber qué bloques ya existen; solo cifra con nonce aleatorio AES-256-GCM y sube los bloques realmente nuevos.',
         'En la Bóveda cifrada: Cada archivo cifrado usa un salt/nonce aleatorio distinto. Para no re-subirlo ni re-descargarlo en cada arranque, CucuDrive guarda en tu índice local el tamaño, fecha y SHA-256 en claro junto al MD5 del archivo cifrado en Drive. Si ninguno cambió, se omiten transferencias innecesarias.',
         'Privacidad intacta (sin deduplicación entre usuarios): Todo el cálculo ocurre 100 % en tu equipo. Google Drive nunca conoce los hashes del contenido original ni se deduplica nunca con datos de otros usuarios.',
+      ],
+    ),
+    _HelpTopic(
+      title: 'Recuperación de Emergencia Offline (sin Google API)',
+      icon: Icons.verified_user_rounded,
+      category: 'Seguridad',
+      badge: '100 % Offline',
+      keywords: [
+        'offline',
+        'takeout',
+        'google api',
+        'emergencia',
+        'descifrar',
+        'sin conexion',
+        'boveda',
+        'backups',
+        'cucupack',
+        'cucuvault',
+        'independencia',
+      ],
+      summary:
+          'Descifra tu Bóveda y restaura tus Backups AES-256 sin usar Google Drive API ni tener cuenta vinculada.',
+      details: [
+        'Tus datos nunca quedan atrapados: si algún día Google Drive API deja de estar disponible o cambia, puedes descargar manualmente tus carpetas («CucuDrive Bóveda» o «CucuDrive Backups») desde drive.google.com (clic derecho → Descargar) o desde Google Takeout (https://takeout.google.com).',
+        '¿Qué es Google Takeout? Es el servicio oficial y gratuito de Google (takeout.google.com) para exportar y descargar una copia completa de tus datos en archivos .zip sin usar APIs de terceros. Permite marcar solo Google Drive e incluso elegir únicamente las carpetas «CucuDrive Bóveda» o «CucuDrive Backups», ideal si ocupan decenas de gigabytes.',
+        'Recuperación de Bóveda offline: en la pestaña Bóveda (incluso sin vincular Google Drive) pulsa «Recuperar offline (sin Google API)», elige la carpeta descargada o la raíz descomprimida de Takeout, introduce tu contraseña o clave de recuperación y elige dónde guardar tus archivos descifrados.',
+        'Restauración de Backups offline: en la pestaña Backups pulsa «Recuperar offline (Takeout)», selecciona la carpeta descargada y CucuDrive detectará automáticamente tus planes, puntos temporales y contenedores .cucupack, verificando el SHA-256 de cada bloque.',
+        'Formatos 100 % abiertos y autocontenidos (GNU GPLv3): todos los metadatos necesarios (cucuvault.json, plan.json, catalog.json.gz y snapshots) viven dentro de tus propias carpetas en Drive usando criptografía estándar (PBKDF2-HMAC-SHA256 + AES-256-GCM). No dependes de ningún servidor externo.',
       ],
     ),
     _HelpTopic(
@@ -816,6 +845,33 @@ class _HelpScreenState extends State<HelpScreen> {
       ],
     ),
     _HelpTopic(
+      title: 'Emergency Offline Recovery (No Google API Needed)',
+      icon: Icons.verified_user_rounded,
+      category: 'Safety',
+      badge: '100% Offline',
+      keywords: [
+        'offline',
+        'takeout',
+        'google api',
+        'emergency',
+        'decrypt',
+        'vault',
+        'backups',
+        'cucupack',
+        'cucuvault',
+        'lock-in',
+      ],
+      summary:
+          'Decrypt your Vault and restore AES-256 Backups locally without Google Drive API or even a linked account.',
+      details: [
+        'Zero lock-in peace of mind: even if Google Drive API ever becomes unavailable, you can manually download your "CucuDrive Bóveda" or "CucuDrive Backups" folders from drive.google.com (right-click → Download) or Google Takeout (https://takeout.google.com).',
+        'What is Google Takeout? It is Google’s official, free data export tool (takeout.google.com) that packages your account data into .zip files without using third-party APIs. You can select Drive only — and even pick just "CucuDrive Bóveda" or "CucuDrive Backups" — making it ideal for multi-gigabyte backups.',
+        'Offline Vault recovery: open the Vault tab (works even with no Google account connected), click "Recuperar offline (sin Google API)", pick your downloaded folder or extracted Takeout root, enter your password or recovery key, and decrypt straight to disk.',
+        'Offline Backup restore: open the Backups tab, click "Recuperar offline (Takeout)", select the downloaded folder, and CucuDrive discovers all plans, snapshots, and .cucupack containers locally with full SHA-256 chunk verification.',
+        '100% open, self-contained formats (GNU GPLv3): all metadata (cucuvault.json, plan.json, catalog.json.gz, snapshots) lives inside your own Drive folders using standard PBKDF2-HMAC-SHA256 + AES-256-GCM cryptography.',
+      ],
+    ),
+    _HelpTopic(
       title: 'Real-Time Watching (Recursive inotify)',
       icon: Icons.visibility_rounded,
       category: 'Sync',
@@ -1075,6 +1131,10 @@ class _HelpScreenState extends State<HelpScreen> {
           ),
           children: [
             _buildHeroBanner(context),
+            if (!_isAndroid) ...[
+              const SizedBox(height: 14),
+              _buildOfflineRecoveryHighlight(context, scheme, t),
+            ],
             const SizedBox(height: 14),
             _buildSearchBar(context, scheme),
             const SizedBox(height: 12),
@@ -1166,6 +1226,114 @@ class _HelpScreenState extends State<HelpScreen> {
                 ),
               ],
             ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildOfflineRecoveryHighlight(
+    BuildContext context,
+    ColorScheme scheme,
+    TextTheme t,
+  ) {
+    final es = CucuI18n.instance.isSpanish;
+    const okGreen = Color(0xFF22C55E);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            okGreen.withValues(alpha: 0.14),
+            scheme.surfaceContainerHigh,
+          ],
+        ),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: okGreen.withValues(alpha: 0.45), width: 1.2),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: okGreen.withValues(alpha: 0.18),
+                  borderRadius: BorderRadius.circular(11),
+                ),
+                child: const Icon(Icons.verified_user_rounded, color: okGreen, size: 22),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          es
+                              ? 'Tus datos cifrados nunca quedan atrapados'
+                              : 'Your encrypted data is never locked in',
+                          style: t.titleSmall?.copyWith(fontWeight: FontWeight.w800),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: okGreen.withValues(alpha: 0.18),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(color: okGreen.withValues(alpha: 0.5)),
+                          ),
+                          child: Text(
+                            es ? 'Recuperación local' : 'Local recovery',
+                            style: t.labelSmall?.copyWith(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w800,
+                              color: okGreen,
+                              letterSpacing: 0.3,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      es
+                          ? 'Aunque Google Drive API falte algún día, baja tus carpetas desde drive.google.com o Google Takeout y descifra tu Bóveda o restaura tus Backups AES-256 directamente aquí, sin cuenta ni Internet.'
+                          : 'Even if Google Drive API ever goes away, download your folders via drive.google.com or Google Takeout and decrypt your Vault or restore AES-256 Backups right here — no account or Internet required.',
+                      style: t.bodySmall?.copyWith(
+                        color: scheme.onSurface.withValues(alpha: 0.88),
+                        height: 1.4,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              FilledButton.tonalIcon(
+                onPressed: () => showOfflineVaultRecoveryDialog(context),
+                icon: const Icon(Icons.enhanced_encryption_rounded, size: 17),
+                label: Text(es ? 'Descifrar Bóveda offline' : 'Decrypt Vault offline'),
+              ),
+              FilledButton.tonalIcon(
+                onPressed: () => showOfflineBackupRecoveryDialog(context),
+                icon: const Icon(Icons.restore_page_rounded, size: 17),
+                label: Text(es ? 'Restaurar Backup offline' : 'Restore Backup offline'),
+              ),
+            ],
           ),
         ],
       ),

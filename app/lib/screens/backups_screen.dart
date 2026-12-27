@@ -19,6 +19,7 @@ import '../widgets.dart';
 import 'backup_events_view.dart';
 import 'backup_health_panel.dart';
 import 'backup_maintenance_view.dart';
+import 'offline_recovery_dialogs.dart';
 import 'drive_trash_ui.dart';
 
 enum _BackupSubTab {
@@ -895,6 +896,14 @@ class _BackupsScreenState extends State<BackupsScreen> {
               onPressed: (bm.isRunning || bm.isBatchRunning) ? null : _openDiscoverDialog,
               icon: const Icon(Icons.cloud_download_outlined, size: 18),
               label: Text(tr('backup.btn_discover')),
+            ),
+            OutlinedButton.icon(
+              key: const Key('btn_backup_offline_recovery'),
+              onPressed: (bm.isRunning || bm.isBatchRunning)
+                  ? null
+                  : () => showOfflineBackupRecoveryDialog(context),
+              icon: const Icon(Icons.folder_zip_outlined, size: 18),
+              label: const Text('Recuperar offline (Takeout)'),
             ),
           ],
         ),

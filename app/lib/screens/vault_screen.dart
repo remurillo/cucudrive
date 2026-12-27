@@ -13,6 +13,7 @@ import '../theme.dart';
 import '../vault/vault_crypto.dart';
 import '../vault/vault_engine.dart';
 import '../widgets.dart';
+import 'offline_recovery_dialogs.dart';
 
 /// Pestaña **Bóveda** (cifrado zero-knowledge de nombres y contenidos en cliente).
 /// Permite elegir en cada PC entre **Unidad virtual** (sin copia en claro en SSD al bloquear)
@@ -666,10 +667,23 @@ class _VaultScreenState extends State<VaultScreen> {
                 const SizedBox(height: 16),
                 Align(
                   alignment: Alignment.centerRight,
-                  child: FilledButton.icon(
-                    onPressed: widget.onOpenAccount,
-                    icon: const Icon(Icons.cloud_outlined),
-                    label: const Text('Ir a Cuenta Drive'),
+                  child: Wrap(
+                    spacing: 10,
+                    runSpacing: 8,
+                    alignment: WrapAlignment.end,
+                    children: [
+                      OutlinedButton.icon(
+                        key: const Key('btn_vault_offline_recovery'),
+                        onPressed: () => showOfflineVaultRecoveryDialog(context),
+                        icon: const Icon(Icons.folder_zip_outlined, size: 18),
+                        label: const Text('Recuperar offline (sin Google API)'),
+                      ),
+                      FilledButton.icon(
+                        onPressed: widget.onOpenAccount,
+                        icon: const Icon(Icons.cloud_outlined),
+                        label: const Text('Ir a Cuenta Drive'),
+                      ),
+                    ],
                   ),
                 ),
               ],
@@ -982,6 +996,12 @@ class _VaultScreenState extends State<VaultScreen> {
           runSpacing: 8,
           children: [
             TextButton.icon(
+              key: const Key('btn_vault_offline_recovery'),
+              onPressed: _busy ? null : () => showOfflineVaultRecoveryDialog(context),
+              icon: const Icon(Icons.folder_zip_outlined, size: 18),
+              label: const Text('Recuperar offline'),
+            ),
+            TextButton.icon(
               onPressed: _busy ? null : () => v.checkRemoteStatus(),
               icon: const Icon(Icons.refresh_rounded, size: 18),
               label: const Text('Comprobar de nuevo'),
@@ -1105,10 +1125,22 @@ class _VaultScreenState extends State<VaultScreen> {
                 spacing: 12,
                 runSpacing: 8,
                 children: [
-                  TextButton.icon(
-                    onPressed: _busy ? null : _showRecoveryUnlockDialog,
-                    icon: const Icon(Icons.key_rounded, size: 18),
-                    label: const Text('Usar clave de recuperación'),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: [
+                      TextButton.icon(
+                        onPressed: _busy ? null : _showRecoveryUnlockDialog,
+                        icon: const Icon(Icons.key_rounded, size: 18),
+                        label: const Text('Usar clave de recuperación'),
+                      ),
+                      TextButton.icon(
+                        key: const Key('btn_vault_offline_recovery'),
+                        onPressed: _busy ? null : () => showOfflineVaultRecoveryDialog(context),
+                        icon: const Icon(Icons.folder_zip_outlined, size: 18),
+                        label: const Text('Recuperar offline'),
+                      ),
+                    ],
                   ),
                   FilledButton.icon(
                     style: FilledButton.styleFrom(
@@ -1745,6 +1777,22 @@ class _VaultScreenState extends State<VaultScreen> {
                   ),
                   onPressed: () => _showChangePasswordDialog(),
                   child: const Text('Cambiar contraseña'),
+                ),
+              ),
+              Divider(height: 1, indent: 20, endIndent: 20, color: scheme.outlineVariant.withValues(alpha: 0.32)),
+              settingRow(
+                icon: Icons.folder_zip_outlined,
+                title: 'Recuperación offline (sin Google API)',
+                tooltip:
+                    'Descifra una carpeta «CucuDrive Bóveda» descargada manualmente desde Google Drive o Google Takeout sin usar la API de Google',
+                trailing: OutlinedButton(
+                  key: const Key('btn_vault_offline_recovery'),
+                  style: OutlinedButton.styleFrom(
+                    shape: const StadiumBorder(),
+                    padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+                  ),
+                  onPressed: () => showOfflineVaultRecoveryDialog(context),
+                  child: const Text('Descifrar carpeta local'),
                 ),
               ),
             ],
