@@ -923,12 +923,15 @@ class AppState extends ChangeNotifier {
     }
 
     if (Platform.isLinux) {
+      final isFlutterTest = Platform.environment.containsKey('FLUTTER_TEST');
       _folderBadges = LinuxFolderBadges(
         supportDir: supportDir,
-        enableSystemGio: !useSimulatedForTests && enableBackgroundWatchers,
+        enableSystemGio: !useSimulatedForTests && enableBackgroundWatchers && !isFlutterTest,
       );
-      unawaited(_deployTrayAssetsLocally());
-      unawaited(_folderBadges!.deployAssets());
+      if (!isFlutterTest) {
+        unawaited(_deployTrayAssetsLocally());
+        unawaited(_folderBadges!.deployAssets());
+      }
       registerTraySyncHandler(
         () {
           if (!_syncInProgress && _syncEnabled && !_isPaused) {
