@@ -114,6 +114,104 @@ void main() {
         equals(docBytes),
       );
     });
+
+    test('unifica automáticamente partes divididas de Google Drive (-001 y -002) y detecta parte incompleta',
+        () async {
+      final tmp = Directory.systemTemp.createTempSync('cucu_split_vault_');
+      addTearDown(() {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      });
+
+      final supportDir = Directory(p.join(tmp.path, 'support'))..createSync();
+      final cloudRoot = Directory(p.join(tmp.path, 'cloud'))..createSync();
+      final backend = SimulatedDriveBackend(cloudStorageDir: cloudRoot);
+      final vault = VaultEngine(
+        supportDir: supportDir,
+        backendProvider: () => backend,
+        cloudOnly: true,
+        enableBackgroundWatchers: false,
+        integrateWithDesktop: false,
+        kdfIterationsOverride: 1000,
+      );
+      await vault.init();
+      await vault.createVault(password: 'clave-split-vault', mode: VaultAccessMode.cloudOnDemand);
+      await vault.createFolderInVault('Finanzas');
+
+      final staging = Directory(p.join(tmp.path, 'staging'))..createSync();
+      final b1 = utf8.encode('Archivo en parte 001 raíz');
+      final b2 = utf8.encode('Archivo en parte 002 raíz');
+      final b3 = utf8.encode('Subarchivo en parte 001');
+      final b4 = utf8.encode('Subarchivo en parte 002');
+      await vault.uploadFilesToVault([
+        File(p.join(staging.path, 'uno.txt'))..writeAsBytesSync(b1),
+        File(p.join(staging.path, 'dos.txt'))..writeAsBytesSync(b2),
+      ]);
+      await vault.uploadFilesToVault(
+        [
+          File(p.join(staging.path, 'sub1.txt'))..writeAsBytesSync(b3),
+          File(p.join(staging.path, 'sub2.txt'))..writeAsBytesSync(b4),
+        ],
+        targetFolder: 'Finanzas',
+      );
+      await vault.lock();
+      vault.dispose();
+
+      // Localizar la bóveda cifrada generada y repartirla en -001 y -002 como hace Google Drive
+      final fullVaultDir = (await OfflineVaultRecovery.discoverAndInspect(tmp))!.vaultRootDir;
+      final splitParent = Directory(p.join(tmp.path, 'descargas'))..createSync();
+      final part1 = Directory(
+        p.join(splitParent.path, 'CucuDrive Bóveda-20261227T230403Z-1-001', 'CucuDrive Bóveda'),
+      )..createSync(recursive: true);
+      final part2 = Directory(
+        p.join(splitParent.path, 'CucuDrive Bóveda-20261227T230403Z-1-002', 'CucuDrive Bóveda'),
+      )..createSync(recursive: true);
+
+      // cucuvault.json solo en -001
+      File(p.join(fullVaultDir.path, 'cucuvault.json'))
+          .copySync(p.join(part1.path, 'cucuvault.json'));
+
+      final rootFiles = fullVaultDir
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.endsWith('.cv'))
+          .toList()
+        ..sort((a, b) => a.path.compareTo(b.path));
+      expect(rootFiles.length, 2);
+      rootFiles[0].copySync(p.join(part1.path, p.basename(rootFiles[0].path)));
+      rootFiles[1].copySync(p.join(part2.path, p.basename(rootFiles[1].path)));
+
+      final encFolder = fullVaultDir.listSync().whereType<Directory>().first;
+      final encFolderName = p.basename(encFolder.path);
+      final subFiles = encFolder.listSync().whereType<File>().toList()
+        ..sort((a, b) => a.path.compareTo(b.path));
+      expect(subFiles.length, 2);
+      Directory(p.join(part1.path, encFolderName)).createSync(recursive: true);
+      Directory(p.join(part2.path, encFolderName)).createSync(recursive: true);
+      subFiles[0].copySync(p.join(part1.path, encFolderName, p.basename(subFiles[0].path)));
+      subFiles[1].copySync(p.join(part2.path, encFolderName, p.basename(subFiles[1].path)));
+
+      // Solo -002 -> devuelve null pero hasPartialVaultParts == true
+      expect(await OfflineVaultRecovery.discoverAndInspect(part2.parent), isNull);
+      expect(await OfflineVaultRecovery.hasPartialVaultParts(part2.parent), isTrue);
+
+      // Carpeta padre con -001 y -002 -> fusiona automáticamente ambas partes
+      final merged = await OfflineVaultRecovery.discoverAndInspect(splitParent);
+      expect(merged, isNotNull);
+      expect(merged!.mergedPartsCount, 2);
+      expect(merged.encryptedFilesCount, 4);
+
+      final outDir = Directory(p.join(tmp.path, 'out_split_vault'));
+      final res = await OfflineVaultRecovery.recoverToDirectory(
+        vaultInfo: merged,
+        destinationDir: outDir,
+        password: 'clave-split-vault',
+      );
+      expect(res.decryptedFiles, 4);
+      expect(File(p.join(outDir.path, 'uno.txt')).readAsBytesSync(), equals(b1));
+      expect(File(p.join(outDir.path, 'dos.txt')).readAsBytesSync(), equals(b2));
+      expect(File(p.join(outDir.path, 'Finanzas', 'sub1.txt')).readAsBytesSync(), equals(b3));
+      expect(File(p.join(outDir.path, 'Finanzas', 'sub2.txt')).readAsBytesSync(), equals(b4));
+    });
   });
 
   group('OfflineBackupRecovery (sin Google Drive API)', () {
@@ -232,6 +330,102 @@ void main() {
           .whereType<File>()
           .firstWhere((f) => f.path.endsWith('guia.md'));
       expect(restoredGuia.readAsBytesSync(), equals(plainPayload));
+    });
+
+    test('unifica automáticamente partes ZIP divididas (-001 y -002) y detecta parte incompleta',
+        () async {
+      final tmp = Directory.systemTemp.createTempSync('cucu_split_backup_');
+      addTearDown(() {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      });
+
+      final supportDir = Directory(p.join(tmp.path, 'support'))..createSync();
+      final cloudRoot = Directory(p.join(tmp.path, 'cloud'))..createSync();
+      final srcDir = Directory(p.join(tmp.path, 'src_split'))..createSync();
+
+      final payloadA = utf8.encode('Datos en snapshot 1 y pack 1');
+      final payloadB = List<int>.generate(90 * 1024, (i) => (i * 41 + 9) & 0xFF);
+      File(p.join(srcDir.path, 'archivoA.txt')).writeAsBytesSync(payloadA);
+
+      final backend = SimulatedDriveBackend(cloudStorageDir: cloudRoot);
+      final manager = BackupManager(supportDir: supportDir, backendProvider: () => backend);
+      await manager.init(enableScheduler: false);
+      final plan = await manager.createPlan(
+        name: 'Servidor Split',
+        sourcePaths: [srcDir.path],
+        schedule: BackupSchedule.manual,
+        enableEncryption: true,
+        encryptionPassword: 'clave-split-backup',
+      );
+      await manager.runBackup(plan.id, password: 'clave-split-backup');
+      // Segundo backup incremental para garantizar al menos 2 archivos .cucupack distintos
+      File(p.join(srcDir.path, 'archivoB.bin')).writeAsBytesSync(payloadB);
+      await manager.runBackup(plan.id, password: 'clave-split-backup');
+      manager.dispose();
+
+      // Localizar el plan completo y dividirlo exactamente como hace Google Drive (-001 y -002)
+      final fullPlan = (await OfflineBackupRecovery.discoverPlans(tmp)).first;
+      final splitParent = Directory(p.join(tmp.path, 'borrar'))..createSync();
+      final part1 = Directory(
+        p.join(splitParent.path, '${plan.id}-20261227T230403Z-1-001', plan.id),
+      )..createSync(recursive: true);
+      final part2 = Directory(
+        p.join(splitParent.path, '${plan.id}-20261227T230403Z-1-002', plan.id),
+      )..createSync(recursive: true);
+
+      // Parte -001: plan.json, catalog.json.gz y primer pack
+      File(p.join(fullPlan.planDir.path, 'plan.json')).copySync(p.join(part1.path, 'plan.json'));
+      File(p.join(fullPlan.planDir.path, 'catalog.json.gz'))
+          .copySync(p.join(part1.path, 'catalog.json.gz'));
+
+      final allPacks = Directory(p.join(fullPlan.planDir.path, 'packs'))
+          .listSync()
+          .whereType<File>()
+          .toList()
+        ..sort((a, b) => a.path.compareTo(b.path));
+      expect(allPacks.length, greaterThanOrEqualTo(2));
+      Directory(p.join(part1.path, 'packs')).createSync(recursive: true);
+      Directory(p.join(part2.path, 'packs')).createSync(recursive: true);
+      allPacks.first.copySync(p.join(part1.path, 'packs', p.basename(allPacks.first.path)));
+      for (final extraPack in allPacks.skip(1)) {
+        extraPack.copySync(p.join(part2.path, 'packs', p.basename(extraPack.path)));
+      }
+
+      // Parte -002: snapshots/ y versions.idx (SIN catalog.json.gz ni plan.json)
+      final snapsSrc = Directory(p.join(fullPlan.planDir.path, 'snapshots'));
+      Directory(p.join(part2.path, 'snapshots')).createSync(recursive: true);
+      for (final sf in snapsSrc.listSync().whereType<File>()) {
+        sf.copySync(p.join(part2.path, 'snapshots', p.basename(sf.path)));
+      }
+      final verIdx = File(p.join(fullPlan.planDir.path, 'versions.idx'));
+      if (verIdx.existsSync()) {
+        verIdx.copySync(p.join(part2.path, 'versions.idx'));
+      }
+
+      // 1. Si el usuario solo selecciona -002 -> vacío pero hasPartialBackupParts == true
+      expect(await OfflineBackupRecovery.discoverPlans(part2.parent), isEmpty);
+      expect(await OfflineBackupRecovery.hasPartialBackupParts(part2.parent), isTrue);
+
+      // 2. Si selecciona la carpeta padre con -001 y -002 -> fusiona automáticamente y restaura todo
+      final discovered = await OfflineBackupRecovery.discoverPlans(splitParent);
+      expect(discovered.length, 1);
+      final merged = discovered.first;
+      expect(merged.planName, 'Servidor Split');
+      expect(merged.mergedPartsCount, 2);
+      expect(merged.missingPackIds, isEmpty);
+      expect(merged.restorableSnapshots.length, greaterThanOrEqualTo(2));
+
+      final outDir = Directory(p.join(tmp.path, 'restore_split'));
+      final res = await OfflineBackupRecovery.restoreSnapshot(
+        planInfo: merged,
+        snapshotId: merged.restorableSnapshots.first.id,
+        destinationDir: outDir,
+        password: 'clave-split-backup',
+      );
+      expect(res.restoredFiles, 2);
+      final files = outDir.listSync(recursive: true).whereType<File>().toList();
+      expect(files.firstWhere((f) => f.path.endsWith('archivoA.txt')).readAsBytesSync(), equals(payloadA));
+      expect(files.firstWhere((f) => f.path.endsWith('archivoB.bin')).readAsBytesSync(), equals(payloadB));
     });
   });
 

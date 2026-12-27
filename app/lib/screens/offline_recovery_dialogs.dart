@@ -117,14 +117,20 @@ class _OfflineVaultRecoveryDialogState extends State<_OfflineVaultRecoveryDialog
       _scanning = true;
     });
     try {
-      final info = await OfflineVaultRecovery.discoverAndInspect(Directory(picked.trim()));
+      final dir = Directory(picked.trim());
+      final info = await OfflineVaultRecovery.discoverAndInspect(dir);
       if (!mounted) return;
       if (info == null) {
+        final hasPartial = await OfflineVaultRecovery.hasPartialVaultParts(dir);
+        if (!mounted) return;
         setState(() {
           _scanning = false;
-          _error =
-              'No se encontró «cucuvault.json» en esa carpeta ni en sus subcarpetas. '
-              'Asegúrate de descomprimir el archivo de Google Takeout o descargar la carpeta «CucuDrive Bóveda» completa.';
+          _error = hasPartial
+              ? 'Esta carpeta parece una parte incompleta de una descarga dividida de Google Drive '
+                  '(se detectaron archivos cifrados .cv, pero falta «cucuvault.json», normalmente en la parte -001.zip). '
+                  'Descomprime todas las partes (-001, -002…) en la misma carpeta y selecciona esa carpeta padre.'
+              : 'No se encontró «cucuvault.json» en esa carpeta ni en sus subcarpetas. '
+                  'Asegúrate de descomprimir el archivo de Google Takeout o descargar la carpeta «CucuDrive Bóveda» completa.';
         });
       } else {
         setState(() {
@@ -230,7 +236,8 @@ class _OfflineVaultRecoveryDialogState extends State<_OfflineVaultRecoveryDialog
                 text:
                     'Descifra tus archivos 100 % en local sin usar la API de Google Drive ni Internet. '
                     'Solo necesitas la carpeta «CucuDrive Bóveda» descargada desde drive.google.com o Google Takeout '
-                    'y tu contraseña (o clave de recuperación).',
+                    'y tu contraseña (o clave de recuperación). Si Google dividió la descarga en varios ZIP (-001, -002…), '
+                    'descomprímelos en la misma carpeta padre y selecciónala.',
               ),
               const SizedBox(height: 16),
               if (_result != null) ...[
@@ -331,7 +338,8 @@ class _OfflineVaultRecoveryDialogState extends State<_OfflineVaultRecoveryDialog
                         Expanded(
                           child: Text(
                             'Bóveda detectada: ${_vaultInfo!.encryptedFilesCount} archivos cifrados '
-                            '(${formatBytes(_vaultInfo!.totalEncryptedBytes)}) · AES-256-GCM',
+                            '(${formatBytes(_vaultInfo!.totalEncryptedBytes)}) · AES-256-GCM'
+                            '${_vaultInfo!.mergedPartsCount > 1 ? ' · ${_vaultInfo!.mergedPartsCount} partes ZIP unificadas' : ''}',
                             style: t.bodySmall?.copyWith(fontWeight: FontWeight.w600),
                           ),
                         ),
@@ -527,14 +535,21 @@ class _OfflineBackupRecoveryDialogState extends State<_OfflineBackupRecoveryDial
       _scanning = true;
     });
     try {
-      final found = await OfflineBackupRecovery.discoverPlans(Directory(picked.trim()));
+      final dir = Directory(picked.trim());
+      final found = await OfflineBackupRecovery.discoverPlans(dir);
       if (!mounted) return;
       if (found.isEmpty) {
+        final hasPartial = await OfflineBackupRecovery.hasPartialBackupParts(dir);
+        if (!mounted) return;
         setState(() {
           _scanning = false;
-          _error =
-              'No se encontraron planes de backup («catalog.json.gz») en esa carpeta ni en sus subcarpetas. '
-              'Asegúrate de descomprimir el archivo de Google Takeout o descargar la carpeta «CucuDrive Backups» completa.';
+          _error = hasPartial
+              ? 'Esta carpeta parece una parte incompleta de una descarga dividida de Google Drive '
+                  '(por ejemplo -002.zip): se encontraron archivos de backup (packs, snapshots o versions.idx), '
+                  'pero falta «catalog.json.gz» (normalmente en la parte -001.zip). '
+                  'Descomprime todas las partes (-001, -002…) en la misma carpeta y selecciona esa carpeta padre.'
+              : 'No se encontraron planes de backup («catalog.json.gz») en esa carpeta ni en sus subcarpetas. '
+                  'Asegúrate de descomprimir el archivo de Google Takeout o descargar la carpeta «CucuDrive Backups» completa.';
         });
       } else {
         final first = found.first;
@@ -646,8 +661,9 @@ class _OfflineBackupRecoveryDialogState extends State<_OfflineBackupRecoveryDial
                 context,
                 text:
                     'Restaura y descifra cualquier plan de backup 100 % en local sin usar Google Drive API. '
-                    'Solo necesitas la carpeta «CucuDrive Backups» descargada desde drive.google.com o Google Takeout '
-                    '(y la contraseña si el plan tiene cifrado AES-256).',
+                    'Puedes descargar toda la carpeta «CucuDrive Backups» o solo la carpeta de un plan concreto dentro de ella '
+                    '(p. ej. «plan_…») desde drive.google.com o Google Takeout. Si Google dividió la descarga en varios ZIP '
+                    '(-001, -002…), descomprímelos en la misma carpeta padre y selecciónala.',
               ),
               const SizedBox(height: 16),
               if (_result != null) ...[
@@ -687,7 +703,7 @@ class _OfflineBackupRecoveryDialogState extends State<_OfflineBackupRecoveryDial
                 ),
               ] else ...[
                 Text(
-                  '1. Carpeta descargada (CucuDrive Backups o Google Takeout)',
+                  '1. Carpeta descargada (CucuDrive Backups, un plan concreto o Takeout)',
                   style: t.labelLarge?.copyWith(fontWeight: FontWeight.w700),
                 ),
                 const SizedBox(height: 8),
@@ -744,7 +760,8 @@ class _OfflineBackupRecoveryDialogState extends State<_OfflineBackupRecoveryDial
                           value: pInfo,
                           child: Text(
                             '${pInfo.planName} (${pInfo.deviceName}) · '
-                            '${pInfo.encrypted ? 'AES-256' : 'Sin cifrar'}',
+                            '${pInfo.encrypted ? 'AES-256' : 'Sin cifrar'}'
+                            '${pInfo.mergedPartsCount > 1 ? ' · ${pInfo.mergedPartsCount} partes' : ''}',
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
@@ -796,7 +813,7 @@ class _OfflineBackupRecoveryDialogState extends State<_OfflineBackupRecoveryDial
                     const SizedBox(height: 8),
                     Text(
                       'Aviso: faltan ${plan.missingPackIds.length} archivo(s) .cucupack en packs/. '
-                      'Comprueba que descargaste la carpeta completa.',
+                      'Si Google Drive dividió la descarga en varios ZIP (-001, -002…), descomprime todas las partes en la misma carpeta.',
                       style: t.bodySmall?.copyWith(color: cucuBeak),
                     ),
                   ],

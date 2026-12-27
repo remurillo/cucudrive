@@ -1,7 +1,7 @@
 name: cucu_drive
 description: "CucuDrive: sincronización inteligente de Google Drive para Ubuntu."
 publish_to: 'none'
-version: 1.6.7+36
+version: 1.6.8+37
 
 environment:
   sdk: ^3.14.0

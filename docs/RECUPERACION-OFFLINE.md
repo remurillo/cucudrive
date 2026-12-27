@@ -10,8 +10,9 @@ Tanto la **Bóveda cifrada** (`CucuDrive Bóveda`) como los **Backups versionado
 
 ### Paso 1 — Descarga tus carpetas manualmente
 Puedes obtener tus archivos cifrados en cualquier momento sin usar la API de Google Drive:
-- Desde **[drive.google.com](https://drive.google.com)**: clic derecho sobre `CucuDrive Bóveda` o `CucuDrive Backups` → **Descargar**, y descomprime el `.zip`.
+- Desde **[drive.google.com](https://drive.google.com)**: clic derecho sobre `CucuDrive Bóveda`, `CucuDrive Backups` (o solo la carpeta `plan_...` del backup que quieras recuperar) → **Descargar**, y descomprime el `.zip`.
 - O desde **[Google Takeout](https://takeout.google.com)**: el servicio oficial y gratuito de Google para exportar una copia completa de tus datos en `.zip` (amparado por el derecho de portabilidad de datos, sin depender de APIs de terceros). En *takeout.google.com* puedes desmarcar el resto de servicios, elegir solo **Drive** (e incluso seleccionar únicamente `CucuDrive Bóveda` o `CucuDrive Backups`) y descargar tus carpetas cómodamente aunque ocupen decenas de GB.
+- **Descargas grandes divididas en varios ZIP (`-001`, `-002`, …):** cuando una carpeta supera ~2 GB, Google Drive la divide en varias partes. No necesitas mezclarlas a mano: descomprime todas las partes dentro de la misma carpeta padre y selecciona esa carpeta en CucuDrive; el asistente unificará automáticamente `plan.json`, `catalog.json.gz`, `snapshots/`, `packs/` y los archivos `.cv` de todas las partes.
 
 ### Paso 2 — Abre CucuDrive (no necesitas conectar ninguna cuenta)
 No hace falta configurar OAuth ni iniciar sesión en Google Drive:

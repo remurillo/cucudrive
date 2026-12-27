@@ -64,14 +64,24 @@ String? _sanitizeSingleSegment(String segment) {
   return trimmed;
 }
 
+/// Normaliza el nombre de carpeta eliminando el sufijo que añade Google Drive
+/// al dividir descargas grandes en varios ZIP (ej. `Carpeta-20261227T230403Z-1-002` -> `Carpeta`).
+final RegExp _kDriveSplitSuffix = RegExp(r'-\d{8}T\d{6}Z-\d+-\d+$');
+
+String _stripDriveSplitSuffix(String folderName) {
+  return folderName.replaceFirst(_kDriveSplitSuffix, '').trim();
+}
+
 // =============================================================================
 // 1. RECUPERACIÓN OFFLINE DE BÓVEDA CIFRADA (sin Google Drive API)
 // =============================================================================
 
 /// Información detectada de una Bóveda descargada manualmente (Google Drive web / Takeout).
+/// Soporta automáticamente descargas divididas en varios ZIP (`-001`, `-002`, …).
 class OfflineVaultInfo {
   const OfflineVaultInfo({
     required this.vaultRootDir,
+    required this.vaultRootDirs,
     required this.manifest,
     required this.encryptedFilesCount,
     required this.encryptedFoldersCount,
@@ -79,10 +89,16 @@ class OfflineVaultInfo {
   });
 
   final Directory vaultRootDir;
+
+  /// Todas las carpetas raíz de la Bóveda detectadas (1 en descargas simples, varias
+  /// si Google Drive o Takeout dividió la descarga en múltiples ZIP).
+  final List<Directory> vaultRootDirs;
   final VaultManifest manifest;
   final int encryptedFilesCount;
   final int encryptedFoldersCount;
   final int totalEncryptedBytes;
+
+  int get mergedPartsCount => vaultRootDirs.length;
 }
 
 /// Resultado de descifrar una Bóveda localmente sin conexión a Google Drive API.
@@ -107,15 +123,16 @@ class OfflineVaultRecoveryResult {
 /// Motor de recuperación 100 % offline para la **Bóveda cifrada** (`CucuDrive Bóveda`).
 ///
 /// Funciona directamente sobre cualquier carpeta descargada manualmente desde
-/// `drive.google.com` o **Google Takeout**, sin necesidad de credenciales OAuth ni
+/// `drive.google.com` o **Google Takeout**, incluyendo descargas divididas en
+/// múltiples ZIP (`-001`, `-002`, …), sin necesidad de credenciales OAuth ni
 /// acceso a Google Drive API.
 class OfflineVaultRecovery {
   OfflineVaultRecovery._();
 
   static const int _maxDiscoveryDepth = 6;
 
-  /// Busca `cucuvault.json` en [selectedDir] o en sus subcarpetas (útil cuando el usuario
-  /// selecciona la raíz descomprimida de un archivo de Google Takeout).
+  /// Busca `cucuvault.json` en [selectedDir] o en sus subcarpetas y unifica automáticamente
+  /// las partes divididas de la misma Bóveda (p. ej. `-001`, `-002`, … descomprimidos en la misma carpeta).
   static Future<OfflineVaultInfo?> discoverAndInspect(Directory selectedDir) async {
     if (!await selectedDir.exists()) return null;
 
@@ -126,32 +143,63 @@ class OfflineVaultRecovery {
     final raw = jsonDecode(await manifestFile.readAsString()) as Map<String, dynamic>;
     final manifest = VaultManifest.fromJson(raw);
 
+    // Detectar partes hermanas de una descarga dividida en varios ZIP
+    final baseNameKey = _stripDriveSplitSuffix(p.basename(vaultRoot.path)).toLowerCase();
+    final allRoots = <Directory>[vaultRoot];
+    final seenPaths = <String>{p.canonicalize(vaultRoot.path)};
+
+    await _collectSiblingVaultRoots(
+      selectedDir,
+      targetBaseNameLower: baseNameKey,
+      seenPaths: seenPaths,
+      out: allRoots,
+      depth: 0,
+    );
+
     var filesCount = 0;
-    var foldersCount = 0;
+    final uniqueEncryptedFolders = <String>{};
     var totalBytes = 0;
 
-    await for (final entity in vaultRoot.list(recursive: true, followLinks: false)) {
-      final base = p.basename(entity.path);
-      if (base == VaultManifest.fileName || !base.endsWith(VaultCrypto.encryptedNameSuffix)) {
-        continue;
-      }
-      if (entity is Directory) {
-        foldersCount++;
-      } else if (entity is File) {
-        filesCount++;
-        try {
-          totalBytes += await entity.length();
-        } catch (_) {}
+    for (final root in allRoots) {
+      await for (final entity in root.list(recursive: true, followLinks: false)) {
+        final base = p.basename(entity.path);
+        if (base == VaultManifest.fileName || !base.endsWith(VaultCrypto.encryptedNameSuffix)) {
+          continue;
+        }
+        if (entity is Directory) {
+          uniqueEncryptedFolders.add(p.relative(entity.path, from: root.path));
+        } else if (entity is File) {
+          filesCount++;
+          try {
+            totalBytes += await entity.length();
+          } catch (_) {}
+        }
       }
     }
 
     return OfflineVaultInfo(
       vaultRootDir: vaultRoot,
+      vaultRootDirs: allRoots,
       manifest: manifest,
       encryptedFilesCount: filesCount,
-      encryptedFoldersCount: foldersCount,
+      encryptedFoldersCount: uniqueEncryptedFolders.length,
       totalEncryptedBytes: totalBytes,
     );
+  }
+
+  /// Comprueba si [selectedDir] contiene archivos `.cv` cifrados de la Bóveda pero falta
+  /// `cucuvault.json` (típico cuando solo se descargó la parte `-002.zip` de Google Drive).
+  static Future<bool> hasPartialVaultParts(Directory selectedDir) async {
+    if (!await selectedDir.exists()) return false;
+    try {
+      await for (final entity in selectedDir.list(recursive: true, followLinks: false)) {
+        final base = p.basename(entity.path);
+        if (base.endsWith(VaultCrypto.encryptedNameSuffix)) {
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
   }
 
   static Future<Directory?> _findVaultRootDir(Directory dir, {required int depth}) async {
@@ -172,9 +220,55 @@ class OfflineVaultRecovery {
     return null;
   }
 
-  /// Descifra completamente [vaultInfo] hacia [destinationDir] usando la [password] o
-  /// la [recoveryKey] del usuario, verificando la autenticidad AES-256-GCM de cada archivo
-  /// y cada nombre cifrado (`.cv`).
+  static Future<void> _collectSiblingVaultRoots(
+    Directory dir, {
+    required String targetBaseNameLower,
+    required Set<String> seenPaths,
+    required List<Directory> out,
+    required int depth,
+  }) async {
+    final canonical = p.canonicalize(dir.path);
+    final strippedLower = _stripDriveSplitSuffix(p.basename(dir.path)).toLowerCase();
+    if (!seenPaths.contains(canonical) && strippedLower == targetBaseNameLower) {
+      if (await _hasDirectVaultEntries(dir)) {
+        seenPaths.add(canonical);
+        out.add(dir);
+        return;
+      }
+    }
+    if (depth >= _maxDiscoveryDepth) return;
+
+    try {
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is Directory) {
+          final name = p.basename(entity.path);
+          if (name.startsWith('.') || name.endsWith(VaultCrypto.encryptedNameSuffix)) continue;
+          await _collectSiblingVaultRoots(
+            entity,
+            targetBaseNameLower: targetBaseNameLower,
+            seenPaths: seenPaths,
+            out: out,
+            depth: depth + 1,
+          );
+        }
+      }
+    } catch (_) {}
+  }
+
+  static Future<bool> _hasDirectVaultEntries(Directory dir) async {
+    try {
+      await for (final entity in dir.list(followLinks: false)) {
+        final base = p.basename(entity.path);
+        if (base == VaultManifest.fileName || base.endsWith(VaultCrypto.encryptedNameSuffix)) {
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  /// Descifra completamente [vaultInfo] (incluyendo todas las partes divididas unificadas)
+  /// hacia [destinationDir] usando la [password] o la [recoveryKey] del usuario.
   static Future<OfflineVaultRecoveryResult> recoverToDirectory({
     required OfflineVaultInfo vaultInfo,
     required Directory destinationDir,
@@ -215,7 +309,7 @@ class OfflineVaultRecovery {
       await destinationDir.create(recursive: true);
 
       var decryptedFiles = 0;
-      var decryptedFolders = 0;
+      final createdFolders = <String>{};
       var decryptedBytes = 0;
       var processedEncryptedBytes = 0;
       final warnings = <String>[];
@@ -246,7 +340,7 @@ class OfflineVaultRecovery {
           if (entity is Directory) {
             final targetSubDir = Directory(p.join(plainDir.path, plainName));
             await targetSubDir.create(recursive: true);
-            decryptedFolders++;
+            createdFolders.add(p.relative(targetSubDir.path, from: destinationDir.path));
             await walkDir(entity, targetSubDir);
           } else if (entity is File) {
             final encSize = await entity.length();
@@ -287,13 +381,15 @@ class OfflineVaultRecovery {
         }
       }
 
-      await walkDir(vaultInfo.vaultRootDir, destinationDir);
+      for (final root in vaultInfo.vaultRootDirs) {
+        await walkDir(root, destinationDir);
+      }
       sw.stop();
 
       return OfflineVaultRecoveryResult(
         destinationDir: destinationDir,
         decryptedFiles: decryptedFiles,
-        decryptedFolders: decryptedFolders,
+        decryptedFolders: createdFolders.length,
         decryptedBytes: decryptedBytes,
         warnings: warnings,
         duration: sw.elapsed,
@@ -309,37 +405,51 @@ class OfflineVaultRecovery {
 // =============================================================================
 
 /// Plan de backup detectado en una carpeta local (descarga manual de Drive / Google Takeout).
+/// Soporta automáticamente la fusión de partes divididas en varios ZIP (`-001`, `-002`, …).
 class OfflineBackupPlanInfo {
   const OfflineBackupPlanInfo({
     required this.planDir,
+    required this.sourceDirs,
     required this.planId,
     required this.planName,
     required this.deviceName,
     required this.encrypted,
     required this.catalog,
-    required this.availableSnapshotIds,
-    required this.availablePackCount,
+    required this.snapshotFiles,
+    required this.packFiles,
     required this.missingPackIds,
     this.encryptionSaltBase64,
     this.encryptionVerifierBase64,
   });
 
   final Directory planDir;
+
+  /// Todas las carpetas de este plan unificadas (1 en descargas simples, varias si
+  /// Google Drive o Takeout dividió la descarga en múltiples archivos ZIP).
+  final List<Directory> sourceDirs;
   final String planId;
   final String planName;
   final String deviceName;
   final bool encrypted;
   final BackupCatalog catalog;
-  final Set<String> availableSnapshotIds;
-  final int availablePackCount;
+
+  /// Mapa `snapshotId -> File (.snap)` reunido entre todas las partes unificadas.
+  final Map<String, File> snapshotFiles;
+
+  /// Mapa `packId -> File (.cucupack)` reunido entre todas las partes unificadas.
+  final Map<String, File> packFiles;
   final List<String> missingPackIds;
   final String? encryptionSaltBase64;
   final String? encryptionVerifierBase64;
 
+  Set<String> get availableSnapshotIds => snapshotFiles.keys.toSet();
+  int get availablePackCount => packFiles.length;
+  int get mergedPartsCount => sourceDirs.length;
+
   /// Snapshots ordenados del más reciente al más antiguo que tienen archivo `.snap` local.
   List<BackupSnapshotSummary> get restorableSnapshots {
     final list = catalog.snapshots
-        .where((s) => availableSnapshotIds.contains(s.id))
+        .where((s) => snapshotFiles.containsKey(s.id))
         .toList()
       ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
     return list;
@@ -373,23 +483,32 @@ class OfflineBackupRecoveryResult {
 ///
 /// Lee directamente `plan.json`, `catalog.json.gz`, `snapshots/<id>.snap` y
 /// `packs/<packId>.cucupack` desde una carpeta local descargada de Google Drive o
-/// Google Takeout, sin usar `driveFileId` ni la API de Google Drive.
+/// Google Takeout (unificando automáticamente descargas divididas en `-001`, `-002`, …),
+/// sin usar `driveFileId` ni la API de Google Drive.
 class OfflineBackupRecovery {
   OfflineBackupRecovery._();
 
   static const int _maxDiscoveryDepth = 6;
 
   /// Descubre todos los planes de backup válidos dentro de [selectedDir] (ya sea la carpeta
-  /// de un plan concreto, `CucuDrive Backups`, o la raíz de un archivo de Google Takeout).
+  /// de un plan concreto, `CucuDrive Backups`, una carpeta con partes ZIP `-001`/`-002`
+  /// descomprimidas juntas, o la raíz de un archivo de Google Takeout).
   static Future<List<OfflineBackupPlanInfo>> discoverPlans(Directory selectedDir) async {
     if (!await selectedDir.exists()) return const [];
 
-    final planDirs = <Directory>[];
-    await _collectPlanDirs(selectedDir, planDirs, depth: 0);
+    final candidateDirs = <Directory>[];
+    await _collectCandidatePlanDirs(selectedDir, candidateDirs, depth: 0);
+
+    // Agrupar fragmentos del mismo plan (p. ej. plan_xxx en -001 y -002) por nombre normalizado
+    final groups = <String, List<Directory>>{};
+    for (final dir in candidateDirs) {
+      final key = _stripDriveSplitSuffix(p.basename(dir.path)).toLowerCase();
+      groups.putIfAbsent(key, () => <Directory>[]).add(dir);
+    }
 
     final results = <OfflineBackupPlanInfo>[];
-    for (final dir in planDirs) {
-      final info = await _inspectPlanDir(dir);
+    for (final dirs in groups.values) {
+      final info = await _inspectMergedPlanDirs(dirs);
       if (info != null) results.add(info);
     }
 
@@ -397,13 +516,52 @@ class OfflineBackupRecovery {
     return results;
   }
 
-  static Future<void> _collectPlanDirs(
+  /// Comprueba si [selectedDir] contiene fragmentos de backup (`packs/*.cucupack`,
+  /// `snapshots/*.snap`, `versions.idx` o `plan.json`) pero le falta `catalog.json.gz`
+  /// (caso típico cuando solo se descargó una parte como `-002.zip` de Google Drive).
+  static Future<bool> hasPartialBackupParts(Directory selectedDir) async {
+    if (!await selectedDir.exists()) return false;
+    final candidates = <Directory>[];
+    await _collectCandidatePlanDirs(selectedDir, candidates, depth: 0);
+    for (final dir in candidates) {
+      if (!await File(p.join(dir.path, 'catalog.json.gz')).exists()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static Future<bool> _isCandidatePlanDir(Directory dir) async {
+    if (await File(p.join(dir.path, 'catalog.json.gz')).exists()) return true;
+    if (await File(p.join(dir.path, 'plan.json')).exists()) return true;
+    if (await File(p.join(dir.path, 'versions.idx')).exists()) return true;
+
+    final packsDir = Directory(p.join(dir.path, 'packs'));
+    if (await packsDir.exists()) {
+      try {
+        await for (final e in packsDir.list(followLinks: false)) {
+          if (e is File && e.path.endsWith('.cucupack')) return true;
+        }
+      } catch (_) {}
+    }
+
+    final snapsDir = Directory(p.join(dir.path, 'snapshots'));
+    if (await snapsDir.exists()) {
+      try {
+        await for (final e in snapsDir.list(followLinks: false)) {
+          if (e is File && e.path.endsWith('.snap')) return true;
+        }
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  static Future<void> _collectCandidatePlanDirs(
     Directory dir,
     List<Directory> out, {
     required int depth,
   }) async {
-    final catalogFile = File(p.join(dir.path, 'catalog.json.gz'));
-    if (await catalogFile.exists()) {
+    if (await _isCandidatePlanDir(dir)) {
       out.add(dir);
       return;
     }
@@ -414,29 +572,49 @@ class OfflineBackupRecovery {
         if (entity is Directory) {
           final name = p.basename(entity.path);
           if (name.startsWith('.')) continue;
-          await _collectPlanDirs(entity, out, depth: depth + 1);
+          await _collectCandidatePlanDirs(entity, out, depth: depth + 1);
         }
       }
     } catch (_) {}
   }
 
-  static Future<OfflineBackupPlanInfo?> _inspectPlanDir(Directory planDir) async {
+  static Future<OfflineBackupPlanInfo?> _inspectMergedPlanDirs(List<Directory> dirs) async {
+    Directory? primaryCatalogDir;
+    File? catalogFile;
+    File? planManifestFile;
+
+    for (final dir in dirs) {
+      final cf = File(p.join(dir.path, 'catalog.json.gz'));
+      if (catalogFile == null && await cf.exists()) {
+        catalogFile = cf;
+        primaryCatalogDir = dir;
+      }
+      final pf = File(p.join(dir.path, 'plan.json'));
+      if (planManifestFile == null && await pf.exists()) {
+        planManifestFile = pf;
+      }
+    }
+
+    if (catalogFile == null || primaryCatalogDir == null) {
+      return null;
+    }
+
     try {
-      final catalogFile = File(p.join(planDir.path, 'catalog.json.gz'));
       final catalogGz = await catalogFile.readAsBytes();
       final catalogJson =
           jsonDecode(utf8.decode(gzip.decode(catalogGz))) as Map<String, dynamic>;
       final catalog = BackupCatalog.fromJson(catalogJson);
 
-      String planId = catalog.planId.isNotEmpty ? catalog.planId : p.basename(planDir.path);
+      String planId = catalog.planId.isNotEmpty
+          ? catalog.planId
+          : _stripDriveSplitSuffix(p.basename(primaryCatalogDir.path));
       String planName = planId;
-      String deviceName = p.basename(planDir.parent.path);
+      String deviceName = _stripDriveSplitSuffix(p.basename(primaryCatalogDir.parent.path));
       bool encrypted = catalog.snapshots.any((s) => s.encrypted);
       String? salt;
       String? verifier;
 
-      final planManifestFile = File(p.join(planDir.path, 'plan.json'));
-      if (await planManifestFile.exists()) {
+      if (planManifestFile != null) {
         try {
           final manifestRaw =
               jsonDecode(await planManifestFile.readAsString()) as Map<String, dynamic>;
@@ -455,42 +633,49 @@ class OfflineBackupRecovery {
         } catch (_) {}
       }
 
-      final snapsDir = Directory(p.join(planDir.path, 'snapshots'));
-      final availableSnapIds = <String>{};
-      if (await snapsDir.exists()) {
-        await for (final entity in snapsDir.list(followLinks: false)) {
-          if (entity is File && entity.path.endsWith('.snap')) {
-            final base = p.basename(entity.path);
-            availableSnapIds.add(base.substring(0, base.length - '.snap'.length));
+      // Unificar todos los snapshots/*.snap y packs/*.cucupack de todas las partes ZIP
+      final snapshotFiles = <String, File>{};
+      final packFiles = <String, File>{};
+
+      for (final dir in dirs) {
+        final snapsDir = Directory(p.join(dir.path, 'snapshots'));
+        if (await snapsDir.exists()) {
+          await for (final entity in snapsDir.list(followLinks: false)) {
+            if (entity is File && entity.path.endsWith('.snap')) {
+              final base = p.basename(entity.path);
+              final snapId = base.substring(0, base.length - '.snap'.length);
+              snapshotFiles.putIfAbsent(snapId, () => entity);
+            }
           }
         }
-      }
 
-      final packsDir = Directory(p.join(planDir.path, 'packs'));
-      final availablePackIds = <String>{};
-      if (await packsDir.exists()) {
-        await for (final entity in packsDir.list(followLinks: false)) {
-          if (entity is File && entity.path.endsWith('.cucupack')) {
-            final base = p.basename(entity.path);
-            availablePackIds.add(base.substring(0, base.length - '.cucupack'.length));
+        final packsDir = Directory(p.join(dir.path, 'packs'));
+        if (await packsDir.exists()) {
+          await for (final entity in packsDir.list(followLinks: false)) {
+            if (entity is File && entity.path.endsWith('.cucupack')) {
+              final base = p.basename(entity.path);
+              final packId = base.substring(0, base.length - '.cucupack'.length);
+              packFiles.putIfAbsent(packId, () => entity);
+            }
           }
         }
       }
 
       final missingPackIds = <String>[
         for (final packId in catalog.packs.keys)
-          if (!availablePackIds.contains(packId)) packId,
+          if (!packFiles.containsKey(packId)) packId,
       ];
 
       return OfflineBackupPlanInfo(
-        planDir: planDir,
+        planDir: primaryCatalogDir,
+        sourceDirs: dirs,
         planId: planId,
         planName: planName,
         deviceName: deviceName,
         encrypted: encrypted,
         catalog: catalog,
-        availableSnapshotIds: availableSnapIds,
-        availablePackCount: availablePackIds.length,
+        snapshotFiles: snapshotFiles,
+        packFiles: packFiles,
         missingPackIds: missingPackIds,
         encryptionSaltBase64: salt,
         encryptionVerifierBase64: verifier,
@@ -501,8 +686,8 @@ class OfflineBackupRecovery {
   }
 
   /// Restaura un punto temporal ([snapshotId]) de [planInfo] hacia [destinationDir]
-  /// leyendo directamente los `.cucupack` locales, verificando SHA-256 y descifrando con
-  /// AES-256-GCM si el plan está cifrado.
+  /// leyendo directamente los `.cucupack` locales (incluyendo múltiples partes ZIP unificadas),
+  /// verificando SHA-256 y descifrando con AES-256-GCM si el plan está cifrado.
   static Future<OfflineBackupRecoveryResult> restoreSnapshot({
     required OfflineBackupPlanInfo planInfo,
     required String snapshotId,
@@ -529,7 +714,8 @@ class OfflineBackupRecovery {
       final salt = planInfo.encryptionSaltBase64;
       if (salt == null || salt.isEmpty) {
         throw const BackupDecryptionException(
-          'Falta plan.json (sal de cifrado) en la carpeta del backup para derivar la clave.',
+          'Falta plan.json (sal de cifrado) en la carpeta del backup para derivar la clave. '
+          'Si Google Drive dividió la descarga en varios ZIP, asegúrate de descomprimir también la parte -001.',
         );
       }
       onProgress?.call(
@@ -557,7 +743,8 @@ class OfflineBackupRecovery {
     }
 
     // 1. Leer y descifrar el archivo `.snap` local
-    final snapFile = File(p.join(planInfo.planDir.path, 'snapshots', '$snapshotId.snap'));
+    final snapFile = planInfo.snapshotFiles[snapshotId] ??
+        File(p.join(planInfo.planDir.path, 'snapshots', '$snapshotId.snap'));
     if (!await snapFile.exists()) {
       throw StateError('Archivo de snapshot no encontrado en disco: ${snapFile.path}');
     }
@@ -597,21 +784,23 @@ class OfflineBackupRecovery {
     var restoredBytes = 0;
     final warnings = <String>[];
 
-    final packsDir = Directory(p.join(planInfo.planDir.path, 'packs'));
     final openPacks = <String, RandomAccessFile>{};
 
     Future<RandomAccessFile> openPack(String packId) async {
       final cached = openPacks[packId];
       if (cached != null) return cached;
-      // Limitar descriptores abiertos simultáneamente
       if (openPacks.length >= 16) {
         final oldestKey = openPacks.keys.first;
         final oldest = openPacks.remove(oldestKey);
         await oldest?.close();
       }
-      final packFile = File(p.join(packsDir.path, '$packId.cucupack'));
+      final packFile = planInfo.packFiles[packId] ??
+          File(p.join(planInfo.planDir.path, 'packs', '$packId.cucupack'));
       if (!await packFile.exists()) {
-        throw StateError('Contenedor de backup no encontrado en disco: packs/$packId.cucupack');
+        throw StateError(
+          'Contenedor de backup no encontrado en disco: packs/$packId.cucupack. '
+          'Si Google Drive dividió la descarga en varios ZIP (-001, -002…), descomprime todas las partes en la misma carpeta.',
+        );
       }
       final raf = await packFile.open(mode: FileMode.read);
       openPacks[packId] = raf;

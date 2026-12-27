@@ -331,8 +331,9 @@ class _HelpScreenState extends State<HelpScreen> {
       details: [
         'Tus datos nunca quedan atrapados: si algún día Google Drive API deja de estar disponible o cambia, puedes descargar manualmente tus carpetas («CucuDrive Bóveda» o «CucuDrive Backups») desde drive.google.com (clic derecho → Descargar) o desde Google Takeout (https://takeout.google.com).',
         '¿Qué es Google Takeout? Es el servicio oficial y gratuito de Google (takeout.google.com) para exportar y descargar una copia completa de tus datos en archivos .zip sin usar APIs de terceros. Permite marcar solo Google Drive e incluso elegir únicamente las carpetas «CucuDrive Bóveda» o «CucuDrive Backups», ideal si ocupan decenas de gigabytes.',
+        'Descargas grandes divididas en varios ZIP (-001, -002…): Cuando una carpeta supera ~2 GB, Google Drive la divide en varios ZIP. No hace falta mezclarlos a mano: descomprime todas las partes en una misma carpeta padre y selecciónala en CucuDrive; el asistente unifica automáticamente todas las partes (plan.json, catalog.json.gz, snapshots, packs y archivos .cv).',
         'Recuperación de Bóveda offline: en la pestaña Bóveda (incluso sin vincular Google Drive) pulsa «Recuperar offline (sin Google API)», elige la carpeta descargada o la raíz descomprimida de Takeout, introduce tu contraseña o clave de recuperación y elige dónde guardar tus archivos descifrados.',
-        'Restauración de Backups offline: en la pestaña Backups pulsa «Recuperar offline (Takeout)», selecciona la carpeta descargada y CucuDrive detectará automáticamente tus planes, puntos temporales y contenedores .cucupack, verificando el SHA-256 de cada bloque.',
+        'Restauración de Backups offline: en la pestaña Backups pulsa «Recuperar offline (Takeout)», selecciona toda la carpeta «CucuDrive Backups» o solo la carpeta de un plan concreto (plan_…) y CucuDrive detectará automáticamente tus planes, puntos temporales y contenedores .cucupack, verificando el SHA-256 de cada bloque.',
         'Formatos 100 % abiertos y autocontenidos (GNU GPLv3): todos los metadatos necesarios (cucuvault.json, plan.json, catalog.json.gz y snapshots) viven dentro de tus propias carpetas en Drive usando criptografía estándar (PBKDF2-HMAC-SHA256 + AES-256-GCM). No dependes de ningún servidor externo.',
       ],
     ),
@@ -866,8 +867,9 @@ class _HelpScreenState extends State<HelpScreen> {
       details: [
         'Zero lock-in peace of mind: even if Google Drive API ever becomes unavailable, you can manually download your "CucuDrive Bóveda" or "CucuDrive Backups" folders from drive.google.com (right-click → Download) or Google Takeout (https://takeout.google.com).',
         'What is Google Takeout? It is Google’s official, free data export tool (takeout.google.com) that packages your account data into .zip files without using third-party APIs. You can select Drive only — and even pick just "CucuDrive Bóveda" or "CucuDrive Backups" — making it ideal for multi-gigabyte backups.',
+        'Large multi-part ZIP downloads (-001, -002…): When a folder exceeds ~2 GB, Google Drive splits it into multiple ZIPs. You do not need to merge them manually: extract all parts into the same parent folder and pick that folder in CucuDrive — the wizard merges all parts automatically.',
         'Offline Vault recovery: open the Vault tab (works even with no Google account connected), click "Recuperar offline (sin Google API)", pick your downloaded folder or extracted Takeout root, enter your password or recovery key, and decrypt straight to disk.',
-        'Offline Backup restore: open the Backups tab, click "Recuperar offline (Takeout)", select the downloaded folder, and CucuDrive discovers all plans, snapshots, and .cucupack containers locally with full SHA-256 chunk verification.',
+        'Offline Backup restore: open the Backups tab, click "Recuperar offline (Takeout)", select either the full "CucuDrive Backups" folder or just a single plan folder (plan_…), and CucuDrive discovers all plans, snapshots, and .cucupack containers locally with full SHA-256 chunk verification.',
         '100% open, self-contained formats (GNU GPLv3): all metadata (cucuvault.json, plan.json, catalog.json.gz, snapshots) lives inside your own Drive folders using standard PBKDF2-HMAC-SHA256 + AES-256-GCM cryptography.',
       ],
     ),
