@@ -10,11 +10,11 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
 /// Versión de CucuDrive TV inyectada al compilar (`--dart-define=APP_VERSION=...`).
-const String tvAppVersion = String.fromEnvironment('APP_VERSION', defaultValue: '1.1.4');
+const String tvAppVersion = String.fromEnvironment('APP_VERSION', defaultValue: '1.1.5');
 
 /// Servidor oficial de actualizaciones de CucuDrive (mismo endpoint que PC y móvil).
 const String tvUpdateServer =
-    String.fromEnvironment('UPDATE_SERVER', defaultValue: 'https://cucudrive.com/app/');
+    String.fromEnvironment('UPDATE_SERVER', defaultValue: 'https://repo.cucudrive.com/app/');
 
 /// Clave pública Ed25519 oficial de CucuDrive (idéntica a `app/lib/update.dart`).
 const String tvUpdatePublicKey =
@@ -104,7 +104,7 @@ TvUpdateInfo verifyTvManifest(
   );
 }
 
-/// Comprueba y descarga actualizaciones firmadas de CucuDrive TV desde `cucudrive.com/app/`.
+/// Comprueba y descarga actualizaciones firmadas de CucuDrive TV desde `repo.cucudrive.com/app/`.
 class TvUpdater extends ChangeNotifier {
   TvUpdater({
     required this.supportDir,

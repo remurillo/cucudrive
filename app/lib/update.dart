@@ -13,13 +13,13 @@ import 'models.dart' show appVersion;
 
 /// Actualizaciones de CucuDrive fuera de las tiendas, como en CucuChat y CucuMail.
 ///
-/// El servidor oficial (cucudrive.com) sirve en /app/ un
+/// El servidor oficial (repo.cucudrive.com) sirve en /app/ un
 /// manifiesto por plataforma: `latest-<plataforma>.json` firmado con Ed25519 (`.sig`, 64 bytes), con la
-/// versión y el SHA-256 del paquete. El .deb (sincroniza el PC) y el APK (sube la cámara y explora la
+/// versión y el SHA-256 del paquete. El .deb/.rpm (sincroniza el PC) y el APK (sube la cámara y explora la
 /// nube) son programas distintos: cada uno tiene su manifiesto y se publican por separado
 /// (packaging/publish.sh). La clave privada solo está en el PC de quien publica; aquí va la pública.
 /// Sin firma válida no se hace caso al manifiesto, y lo descargado tiene que coincidir con su SHA-256.
-const updateServer = String.fromEnvironment('UPDATE_SERVER', defaultValue: 'https://cucudrive.com/app/');
+const updateServer = String.fromEnvironment('UPDATE_SERVER', defaultValue: 'https://repo.cucudrive.com/app/');
 
 /// Formato de paquete Linux inyectado al compilar (`deb` por defecto, `rpm` en Fedora).
 const linuxPkgFormat = String.fromEnvironment('LINUX_PKG', defaultValue: 'deb');
@@ -35,7 +35,7 @@ const _debDir = '/opt/cucu-drive/';
 const _maxPackage = 300 << 20;
 
 /// Plataforma de esta instalación, o null si no se actualiza sola (depuración, compilada a mano…).
-/// Mantiene el sufijo `-public` en los manifiestos de `cucudrive.com/app/` por compatibilidad
+/// Mantiene el sufijo `-public` en los manifiestos de `repo.cucudrive.com/app/` por compatibilidad
 /// con todas las instalaciones existentes.
 String? updatePlatform() {
   if (isPlayStoreBuild) return null;

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Publica CucuDrive TV (Android TV APK) en https://cucudrive.com/app/
+# Publica CucuDrive TV (Android TV APK) en https://repo.cucudrive.com/app/
 # generando `latest-android-tv.json` y su firma Ed25519 `latest-android-tv.json.sig`.
 #
 #   tv/packaging/publish-tv.sh "Novedades"
@@ -19,7 +19,7 @@ CONFIG_PUBLICAR=${CUCUDRIVE_PUBLICAR_ENV:-$HOME/.config/cucudrive-firma/publicar
 # shellcheck disable=SC1090
 [[ -f $CONFIG_PUBLICAR ]] && source "$CONFIG_PUBLICAR"
 HOST_PUBLICO=${CUCUDRIVE_HOST_PUBLICO:-}
-REMOTO_PUBLICO=${CUCUDRIVE_REMOTO_PUBLICO:-/var/www/cucudrive.com/app}
+REMOTO_PUBLICO=${CUCUDRIVE_REMOTO_PUBLICO:-/var/www/repo.cucudrive.com/app}
 
 if [[ -z $LOCAL && -z $HOST_PUBLICO ]]; then
   echo "Falta el servidor: define CUCUDRIVE_HOST_PUBLICO=usuario@servidor en $CONFIG_PUBLICAR" >&2
@@ -82,4 +82,4 @@ ssh "$HOST_PUBLICO" "cd '$REMOTO_PUBLICO' && chmod 644 * \
   && find . -maxdepth 1 -name 'cucu-drive-tv_*_android-tv.apk' ! -name '$NOMBRE' -delete \
   && chown -R www-data:www-data '$REMOTO_PUBLICO' 2>/dev/null || true"
 
-echo "✓ CucuDrive TV v$VERSION publicada en https://cucudrive.com/app/latest-$PLAT.json"
+echo "✓ CucuDrive TV v$VERSION publicada en https://repo.cucudrive.com/app/latest-$PLAT.json"

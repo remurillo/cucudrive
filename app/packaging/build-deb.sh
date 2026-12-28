@@ -37,10 +37,12 @@ install -d "$ROOT/DEBIAN" "$ROOT/opt/$PKG" "$ROOT/usr/bin" \
 	"$ROOT/usr/share/applications" "$ROOT/usr/share/icons/hicolor/512x512/apps" \
 	"$ROOT/usr/share/icons/hicolor/24x24/apps" "$ROOT/usr/share/icons/hicolor/48x48/apps" \
 	"$ROOT/usr/share/icons/hicolor/scalable/emblems" \
-	"$ROOT/usr/share/nautilus-python/extensions"
+	"$ROOT/usr/share/nautilus-python/extensions" \
+	"$ROOT/usr/share/cucudrive/apt"
 cp -a "$BUNDLE/." "$ROOT/opt/$PKG/"
 ln -s "/opt/$PKG/cucu_drive" "$ROOT/usr/bin/cucu-drive"
 install -m 644 assets/icon.png "$ROOT/usr/share/icons/hicolor/512x512/apps/cucu-drive.png"
+install -m 644 packaging/apt/cucudrive.gpg "$ROOT/usr/share/cucudrive/apt/cucudrive.gpg"
 
 for kind in ok syncing error paused; do
   install -m 644 "assets/tray/cucu-tray-$kind-24.png" "$ROOT/usr/share/icons/hicolor/24x24/apps/cucu-tray-$kind.png"
@@ -82,6 +84,15 @@ CTRL
 cat > "$ROOT/DEBIAN/postinst" <<'POST'
 #!/usr/bin/env bash
 set -e
+# Configurar repositorio APT oficial firmado de CucuDrive (solo Debian/Ubuntu)
+if command -v apt-get >/dev/null 2>&1 && [[ -f /usr/share/cucudrive/apt/cucudrive.gpg ]]; then
+  install -d -m 0755 /usr/share/keyrings
+  install -m 0644 /usr/share/cucudrive/apt/cucudrive.gpg /usr/share/keyrings/cucudrive.gpg
+  if [[ ! -f /etc/apt/sources.list.d/cucudrive.list ]]; then
+    echo "deb [arch=amd64 signed-by=/usr/share/keyrings/cucudrive.gpg] https://repo.cucudrive.com/apt stable main" > /etc/apt/sources.list.d/cucudrive.list
+    chmod 0644 /etc/apt/sources.list.d/cucudrive.list
+  fi
+fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
 fi

@@ -84,10 +84,12 @@ install -d %{buildroot}/usr/share/icons/hicolor/24x24/apps
 install -d %{buildroot}/usr/share/icons/hicolor/48x48/apps
 install -d %{buildroot}/usr/share/icons/hicolor/scalable/emblems
 install -d %{buildroot}/usr/share/nautilus-python/extensions
+install -d %{buildroot}/usr/share/cucudrive/apt
 
 cp -a "${BUNDLE}/." %{buildroot}/opt/${PKG}/
 ln -s "/opt/${PKG}/cucu_drive" %{buildroot}/usr/bin/cucu-drive
 install -m 644 "${ASSETS_DIR}/icon.png" %{buildroot}/usr/share/icons/hicolor/512x512/apps/cucu-drive.png
+install -m 644 "${PKG_DIR}/apt/cucudrive-gpg.asc" %{buildroot}/usr/share/cucudrive/apt/RPM-GPG-KEY-cucudrive
 
 for kind in ok syncing error paused; do
   install -m 644 "${ASSETS_DIR}/tray/cucu-tray-\${kind}-24.png" %{buildroot}/usr/share/icons/hicolor/24x24/apps/cucu-tray-\${kind}.png
@@ -118,14 +120,31 @@ DESK
 /usr/share/icons/hicolor/48x48/apps/cucu-tray-*.png
 /usr/share/icons/hicolor/scalable/emblems/emblem-cucudrive-*.svg
 /usr/share/nautilus-python/extensions/cucudrive-nautilus.py
+/usr/share/cucudrive/apt/RPM-GPG-KEY-cucudrive
 
-%post
+%post -p /bin/bash
+if [[ -f /usr/share/cucudrive/apt/RPM-GPG-KEY-cucudrive ]]; then
+  install -d -m 0755 /etc/pki/rpm-gpg /etc/yum.repos.d
+  install -m 0644 /usr/share/cucudrive/apt/RPM-GPG-KEY-cucudrive /etc/pki/rpm-gpg/RPM-GPG-KEY-cucudrive
+  if [[ ! -f /etc/yum.repos.d/cucudrive.repo ]]; then
+    cat > /etc/yum.repos.d/cucudrive.repo <<'REPOEOF'
+[cucudrive]
+name=CucuDrive Official Repository
+baseurl=https://repo.cucudrive.com/rpm/
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-cucudrive
+REPOEOF
+    chmod 0644 /etc/yum.repos.d/cucudrive.repo
+  fi
+fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
 fi
 SPEC
 
-rpmbuild -bb --target "$ARCH" --define "_topdir $TOPDIR" "$SPEC"
+rpmbuild -bb --define "_rpmformat 4" --target "$ARCH" --define "_topdir $TOPDIR" "$SPEC"
 
 BUILT_RPM=$(find "$TOPDIR/RPMS" -name '*.rpm' | head -n 1)
 [[ -f "$BUILT_RPM" ]] || { echo "ERROR: No se encontró el archivo .rpm generado." >&2; exit 1; }
