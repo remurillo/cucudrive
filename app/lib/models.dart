@@ -1,7 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 /// Versión actual de la aplicación CucuDrive (inyectable mediante --dart-define=APP_VERSION=x.y.z).
-const String appVersion = String.fromEnvironment('APP_VERSION', defaultValue: '1.6.9');
+const String appVersion = String.fromEnvironment('APP_VERSION', defaultValue: '1.7.0');
 
 /// CucuDrive se distribuye en una única edición sin credenciales OAuth incrustadas:
 /// cada usuario importa su propio `credentials.json` gratuito de Google Cloud
@@ -445,6 +445,79 @@ class RemoteDriveItem {
   final bool trashed;
   final bool isGoogleNativeDoc;
   final String? thumbnailLink;
+}
+
+/// Revisión histórica de un archivo sincronizado conservada por Google Drive
+/// (normalmente hasta 30 días o indefinidamente si `keepForever` está activo).
+class DriveFileRevision {
+  const DriveFileRevision({
+    required this.id,
+    required this.modifiedAt,
+    required this.size,
+    this.md5Checksum,
+    this.keepForever = false,
+    this.lastModifyingUserName,
+    this.lastModifyingUserEmail,
+    this.originalFilename,
+    this.mimeType,
+  });
+
+  final String id;
+  final DateTime modifiedAt;
+  final int size;
+  final String? md5Checksum;
+  final bool keepForever;
+  final String? lastModifyingUserName;
+  final String? lastModifyingUserEmail;
+  final String? originalFilename;
+  final String? mimeType;
+}
+
+/// Permiso o enlace compartido activo en Google Drive para un archivo o carpeta.
+class DrivePermissionItem {
+  const DrivePermissionItem({
+    required this.id,
+    required this.type,
+    required this.role,
+    this.emailAddress,
+    this.displayName,
+    this.domain,
+  });
+
+  final String id;
+
+  /// `anyone`, `user`, `group` o `domain`.
+  final String type;
+
+  /// `owner`, `writer`, `commenter` o `reader`.
+  final String role;
+
+  final String? emailAddress;
+  final String? displayName;
+  final String? domain;
+
+  bool get isOwner => role == 'owner';
+  bool get isAnyoneLink => type == 'anyone';
+  bool get canEdit =>
+      role == 'writer' || role == 'organizer' || role == 'fileOrganizer' || role == 'owner';
+
+  String get roleLabel => switch (role) {
+        'owner' => 'Propietario',
+        'writer' || 'organizer' || 'fileOrganizer' => 'Edición',
+        'commenter' => 'Comentarios',
+        _ => 'Solo lectura',
+      };
+
+  String get targetLabel {
+    if (isAnyoneLink) return 'Cualquiera con el enlace';
+    if (type == 'domain') return 'Dominio ${domain ?? ''}'.trim();
+    if (displayName != null && displayName!.trim().isNotEmpty) {
+      return emailAddress != null && emailAddress!.isNotEmpty
+          ? '${displayName!.trim()} ($emailAddress)'
+          : displayName!.trim();
+    }
+    return emailAddress ?? type;
+  }
 }
 
 /// Modo de insignias visuales de sincronización en el explorador de archivos Linux (Nautilus / GIO).

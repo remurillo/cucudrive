@@ -54,6 +54,7 @@ class BackupManager extends ChangeNotifier {
     Duration journalMaxAge = BackupJournalManager.defaultMaxJournalAge,
     this.onLog,
     this.onBackgroundCleanupCompleted,
+    this.onScheduledBackupFailed,
   })  : _keyStore = keyStore ?? defaultBackupKeyStore(),
         _sftpConnector = sftpConnector ?? const DartSshSftpConnector(),
         _localCommandRunner = localCommandRunner ?? _defaultRunLocalCommand {
@@ -83,6 +84,7 @@ class BackupManager extends ChangeNotifier {
   late final BackupJournalManager _journal;
   final void Function(String message)? onLog;
   final void Function()? onBackgroundCleanupCompleted;
+  final void Function(BackupPlan plan, Object error)? onScheduledBackupFailed;
   bool _disposed = false;
 
   /// Frecuencia de checkpoints persistentes por número de packs (0 = desactivado por defecto;
@@ -344,6 +346,22 @@ class BackupManager extends ChangeNotifier {
   }
 
   List<BackupPlan> get plans => List.unmodifiable(_plans);
+
+  /// Planes activos (no retirados al histórico).
+  List<BackupPlan> get activePlans =>
+      List.unmodifiable(_plans.where((p) => !p.isRetired));
+
+  /// Planes retirados al histórico (solo lectura/restauración), ordenados del más reciente al más antiguo.
+  List<BackupPlan> get retiredPlans {
+    final list = _plans.where((p) => p.isRetired).toList()
+      ..sort((a, b) {
+        final da = a.retiredAt ?? a.createdAt;
+        final db = b.retiredAt ?? b.createdAt;
+        return db.compareTo(da);
+      });
+    return List.unmodifiable(list);
+  }
+
   List<RetentionPolicy> get customPolicies => List.unmodifiable(_customPolicies);
   List<BackupExecutionEvent> get events => List.unmodifiable(_events);
   List<RetentionPolicy> get allPolicies => [
@@ -378,11 +396,12 @@ class BackupManager extends ChangeNotifier {
     return plan.remoteHostOverride ?? deviceName;
   }
 
-  /// Agrupa todos los planes por equipo/máquina, colocando primero este equipo.
+  /// Agrupa todos los planes activos (no retirados) por equipo/máquina, colocando primero este equipo.
   List<({String deviceLabel, bool isThisDevice, List<BackupPlan> plans})> get plansGroupedByDevice {
     final localPlans = <BackupPlan>[];
     final otherByDevice = <String, List<BackupPlan>>{};
     for (final plan in _plans) {
+      if (plan.isRetired) continue;
       if (isLocalPlan(plan)) {
         localPlans.add(plan);
       } else {
@@ -506,12 +525,29 @@ class BackupManager extends ChangeNotifier {
     final now = nowOverride ?? DateTime.now();
     final out = <BackupPlan>[];
     for (final plan in _plans) {
-      if (!plan.enabled || plan.isPausedAt(now)) continue;
+      if (plan.isRetired || !plan.enabled || plan.isPausedAt(now)) continue;
       if (!plan.enableEncryption || _unlockedKeys.containsKey(plan.id)) continue;
       final interval = plan.schedule.interval;
       if (interval == null) continue;
       final due = plan.lastRunAt == null || now.difference(plan.lastRunAt!) >= interval;
       if (due) out.add(plan);
+    }
+    return out;
+  }
+
+  /// Planes retirados al histórico que están cifrados y bloqueados, y cuya retención
+  /// estimada ya venció (necesitan desbloqueo para ejecutar la purga final automática).
+  List<BackupPlan> lockedRetiredPlansDueForRetention({DateTime? nowOverride}) {
+    final nowUtc = (nowOverride ?? DateTime.now()).toUtc();
+    final out = <BackupPlan>[];
+    for (final plan in _plans) {
+      if (!plan.isRetired) continue;
+      if (!plan.enableEncryption || _unlockedKeys.containsKey(plan.id)) continue;
+      final policy = policyById(plan.retentionPolicyId);
+      final expiry = plan.estimatedRetirementExpiry(policy);
+      if (expiry != null && !nowUtc.isBefore(expiry)) {
+        out.add(plan);
+      }
     }
     return out;
   }
@@ -544,7 +580,7 @@ class BackupManager extends ChangeNotifier {
     await _loadLocalCatalogs();
     await _loadGcQueue();
     await _restoreRememberedKeysFromKeyring();
-    await _journal.restorePersistedPlans(_plans);
+    await _journal.restorePersistedPlans(_plans.where((p) => !p.isRetired).toList());
     _initialized = true;
     if (enableScheduler) {
       _startScheduler();
@@ -1057,7 +1093,7 @@ class BackupManager extends ChangeNotifier {
       notifyListeners();
     }
     for (final plan in List<BackupPlan>.from(_plans)) {
-      if (!plan.enabled) continue;
+      if (plan.isRetired || !plan.enabled) continue;
       if (plan.isPausedAt(now)) continue;
       final interval = plan.schedule.interval;
       if (interval == null) continue;
@@ -1087,6 +1123,41 @@ class BackupManager extends ChangeNotifier {
         await runBackup(plan.id);
       } catch (e) {
         _log('[BACKUP SCHEDULER] Error ejecutando plan ${plan.name}: $e');
+        onScheduledBackupFailed?.call(plan, e);
+      }
+    }
+
+    // Evaluar retención periódica en planes retirados (Histórico) para auto-expirar y limpiar
+    final nowUtc = now.toUtc();
+    for (final plan in _plans.where((p) => p.isRetired).toList()) {
+      if (_isRunning || backendProvider() == null) break;
+      final policy = policyById(plan.retentionPolicyId);
+      if (policy.isUnlimited) continue;
+      final expiry = plan.estimatedRetirementExpiry(policy);
+      final lastCheck = plan.lastRetentionCheckAt?.toUtc();
+      final expiredSinceLastCheck = expiry != null &&
+          !nowUtc.isBefore(expiry) &&
+          (lastCheck == null || lastCheck.isBefore(expiry));
+      final dueByInterval =
+          lastCheck == null || nowUtc.difference(lastCheck) >= const Duration(hours: 24);
+      if (!dueByInterval && !expiredSinceLastCheck) continue;
+
+      if (plan.enableEncryption && !_unlockedKeys.containsKey(plan.id)) {
+        if (expiry != null &&
+            !nowUtc.isBefore(expiry) &&
+            _loggedLockedPlanIds.add('retired:${plan.id}')) {
+          _log(
+            '[BACKUP SCHEDULER] Plan histórico cifrado «${plan.name}» ya venció su retención '
+            'y requiere desbloqueo para completar la limpieza automática.',
+          );
+          notifyListeners();
+        }
+        continue;
+      }
+      try {
+        await applyRetentionAndReclaim(plan.id, nowOverride: now);
+      } catch (e) {
+        _log('[BACKUP SCHEDULER] Error aplicando retención en plan histórico ${plan.name}: $e');
       }
     }
   }
@@ -1583,6 +1654,305 @@ class BackupManager extends ChangeNotifier {
   }
 
   // ---------------------------------------------------------------------------
+  // Exportación e Importación portable de configuración de planes de backup
+  // ---------------------------------------------------------------------------
+
+  static Map<String, dynamic> _sanitizePlanForExport(BackupPlan plan) {
+    final json = plan.toJson();
+    // Eliminar estado transitorio de ejecución / caché remota del equipo origen
+    for (final k in const [
+      'lastRunAt',
+      'lastSnapshotId',
+      'lastStatus',
+      'lastError',
+      'lastVerifiedAt',
+      'lastVerifyOk',
+      'lastVerifySummary',
+      'planManifestDriveFileId',
+      'lastRetentionCheckAt',
+      'remoteHostOverride',
+      'retiredAt',
+    ]) {
+      json.remove(k);
+    }
+    // Garantizar explícitamente que nunca se incluyan secretos en texto plano
+    json.remove('password');
+    json.remove('sftpPassword');
+    json.remove('sftpPassphrase');
+    if (json['sftpSource'] is Map<String, dynamic>) {
+      final sftp = Map<String, dynamic>.from(json['sftpSource'] as Map<String, dynamic>);
+      sftp.remove('password');
+      sftp.remove('passphrase');
+      json['sftpSource'] = sftp;
+    }
+    return json;
+  }
+
+  /// Serializa a JSON legible la configuración de los planes de backup (rutas, exclusiones,
+  /// políticas de retención personalizadas, hooks y SFTP sin contraseñas en claro).
+  String exportPlansConfigJson({
+    Set<String>? planIds,
+    bool includeRetired = false,
+  }) {
+    final selectedPlans = _plans.where((p) {
+      if (planIds != null) return planIds.contains(p.id);
+      return includeRetired || !p.isRetired;
+    }).toList();
+
+    final usedPolicyIds = selectedPlans.map((p) => p.retentionPolicyId).toSet();
+    final exportedPolicies = _customPolicies
+        .where((pol) => !pol.isBuiltIn && (planIds == null || usedPolicyIds.contains(pol.id)))
+        .toList();
+
+    final payload = <String, dynamic>{
+      'format': BackupConfigBundle.formatId,
+      'schemaVersion': BackupConfigBundle.currentSchemaVersion,
+      'exportedAt': DateTime.now().toUtc().toIso8601String(),
+      'sourceDeviceName': deviceName,
+      'customPolicies': exportedPolicies.map((pol) => pol.toJson()).toList(),
+      'plans': selectedPlans.map(_sanitizePlanForExport).toList(),
+    };
+    return const JsonEncoder.withIndent('  ').convert(payload);
+  }
+
+  /// Exporta la configuración de planes de backup a [targetFile].
+  Future<({File file, int plansCount, int customPoliciesCount})> exportPlansConfigToFile(
+    File targetFile, {
+    Set<String>? planIds,
+    bool includeRetired = false,
+  }) async {
+    final raw = exportPlansConfigJson(planIds: planIds, includeRetired: includeRetired);
+    final decoded = jsonDecode(raw) as Map<String, dynamic>;
+    final plansCount = (decoded['plans'] as List<dynamic>).length;
+    final policiesCount = (decoded['customPolicies'] as List<dynamic>).length;
+    await targetFile.parent.create(recursive: true);
+    await targetFile.writeAsString('$raw\n', flush: true);
+    _log(
+      '[BACKUP] Configuración exportada a ${targetFile.path} '
+      '($plansCount planes, $policiesCount políticas personalizadas).',
+    );
+    return (file: targetFile, plansCount: plansCount, customPoliciesCount: policiesCount);
+  }
+
+  /// Parsea y valida un archivo JSON exportado previamente por [exportPlansConfigJson].
+  static BackupConfigBundle parsePlansConfigJson(String rawJson) {
+    final dynamic decoded;
+    try {
+      decoded = jsonDecode(rawJson);
+    } catch (e) {
+      throw FormatException('El archivo no contiene un JSON válido: $e');
+    }
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('Formato de configuración de backup no válido.');
+    }
+    final format = decoded['format'] as String?;
+    if (format != BackupConfigBundle.formatId) {
+      throw const FormatException(
+        'Este archivo no es una exportación de planes de backup de CucuDrive.',
+      );
+    }
+    final schemaVersion = decoded['schemaVersion'] as int? ?? 1;
+    if (schemaVersion > BackupConfigBundle.currentSchemaVersion) {
+      throw FormatException(
+        'Versión de esquema no soportada ($schemaVersion). Actualiza CucuDrive para importarlo.',
+      );
+    }
+
+    final rawPolicies = decoded['customPolicies'];
+    final customPolicies = <RetentionPolicy>[];
+    if (rawPolicies is List<dynamic>) {
+      for (final item in rawPolicies) {
+        if (item is Map<String, dynamic>) {
+          customPolicies.add(RetentionPolicy.fromJson(item));
+        }
+      }
+    }
+
+    final rawPlans = decoded['plans'];
+    if (rawPlans is! List<dynamic>) {
+      throw const FormatException('El archivo no contiene una lista de planes válida.');
+    }
+    final plans = <BackupPlan>[];
+    for (final item in rawPlans) {
+      if (item is Map<String, dynamic> && (item['id'] as String?)?.isNotEmpty == true) {
+        plans.add(BackupPlan.fromJson(item));
+      }
+    }
+
+    return BackupConfigBundle(
+      schemaVersion: schemaVersion,
+      exportedAt: DateTime.tryParse(decoded['exportedAt'] as String? ?? '')?.toUtc() ??
+          DateTime.now().toUtc(),
+      sourceDeviceName: (decoded['sourceDeviceName'] as String?)?.trim().isNotEmpty == true
+          ? (decoded['sourceDeviceName'] as String).trim()
+          : 'Otro equipo',
+      customPolicies: List.unmodifiable(customPolicies),
+      plans: List.unmodifiable(plans),
+    );
+  }
+
+  /// Lee y valida un archivo de configuración exportado desde disco.
+  static Future<BackupConfigBundle> parsePlansConfigFile(File file) async {
+    if (!await file.exists()) {
+      throw StateError('El archivo no existe: ${file.path}');
+    }
+    return parsePlansConfigJson(await file.readAsString());
+  }
+
+  /// Importa los planes (y sus políticas personalizadas) de [bundle] en este equipo.
+  /// - [selectedPlanIds]: si se indica, solo importa esos planes.
+  /// - [overwriteExisting]: si es `true`, actualiza la configuración de planes con mismo `id`
+  ///   preservando su historial/estado local; si es `false`, los omite.
+  /// - [forceManualSchedule]: por seguridad (por defecto `true`), importa los planes en modo
+  ///   Manual para revisar rutas, hooks o contraseñas antes de la primera ejecución.
+  Future<BackupConfigImportResult> importPlansConfig(
+    BackupConfigBundle bundle, {
+    Set<String>? selectedPlanIds,
+    bool overwriteExisting = false,
+    bool forceManualSchedule = true,
+  }) async {
+    final targetPlans = bundle.plans
+        .where((p) => selectedPlanIds == null || selectedPlanIds.contains(p.id))
+        .toList();
+
+    var importedPoliciesCount = 0;
+    final neededPolicyIds = targetPlans.map((p) => p.retentionPolicyId).toSet();
+    for (final pol in bundle.customPolicies) {
+      if (pol.isBuiltIn) continue;
+      if (selectedPlanIds != null && !neededPolicyIds.contains(pol.id)) continue;
+      final existingIdx = _customPolicies.indexWhere((e) => e.id == pol.id);
+      if (existingIdx < 0) {
+        _customPolicies.add(pol);
+        importedPoliciesCount++;
+      } else if (overwriteExisting) {
+        _customPolicies[existingIdx] = pol;
+      }
+    }
+
+    var importedCount = 0;
+    var updatedCount = 0;
+    var skippedCount = 0;
+    final importedPlanNames = <String>[];
+
+    for (final rawPlan in targetPlans) {
+      // Asegurar que la política referenciada existe; si no, usar 30 días por defecto
+      final hasPolicy = allPolicies.any((pol) => pol.id == rawPlan.retentionPolicyId);
+      final effectivePolicyId =
+          hasPolicy ? rawPlan.retentionPolicyId : RetentionPolicy.preset30DaysId;
+      final effectiveSchedule = forceManualSchedule ? BackupSchedule.manual : rawPlan.schedule;
+
+      final existingIdx = _plans.indexWhere((p) => p.id == rawPlan.id);
+      if (existingIdx >= 0) {
+        if (!overwriteExisting) {
+          skippedCount++;
+          continue;
+        }
+        final current = _plans[existingIdx];
+        final merged = current.copyWith(
+          name: rawPlan.name,
+          sourcePaths: rawPlan.sourcePaths,
+          sftpSource: rawPlan.sftpSource,
+          clearSftpSource: rawPlan.sftpSource == null,
+          excludePatterns: rawPlan.excludePatterns,
+          retentionPolicyId: effectivePolicyId,
+          schedule: effectiveSchedule,
+          enableCompression: rawPlan.enableCompression,
+          enableDeduplication: rawPlan.enableDeduplication,
+          enableEncryption: rawPlan.enableEncryption,
+          encryptionSaltBase64: rawPlan.encryptionSaltBase64,
+          encryptionVerifierBase64: rawPlan.encryptionVerifierBase64,
+          clearEncryption: !rawPlan.enableEncryption,
+          autoReclamation: rawPlan.autoReclamation,
+          autoVerifyAfterBackup: rawPlan.autoVerifyAfterBackup,
+          enableJournal: rawPlan.isSftpPlan ? false : rawPlan.enableJournal,
+          journalPersistAcrossRestarts:
+              rawPlan.isSftpPlan ? false : rawPlan.journalPersistAcrossRestarts,
+          preservePermissions: rawPlan.preservePermissions,
+          preserveAcl: rawPlan.isSftpPlan ? false : rawPlan.preserveAcl,
+          preserveXattrs: rawPlan.isSftpPlan ? false : rawPlan.preserveXattrs,
+          preserveLinks: rawPlan.preserveLinks,
+          ignoreVanishedFiles: rawPlan.ignoreVanishedFiles,
+          preBackupCommand: rawPlan.preBackupCommand,
+          clearPreBackupCommand: !rawPlan.hasPreBackupCommand,
+          postBackupCommand: rawPlan.postBackupCommand,
+          clearPostBackupCommand: !rawPlan.hasPostBackupCommand,
+          runHooksLocallyOnSftp: rawPlan.runHooksLocallyOnSftp,
+          enabled: rawPlan.enabled,
+          paused: rawPlan.paused,
+          pausedUntil: rawPlan.pausedUntil,
+          clearPausedUntil: rawPlan.pausedUntil == null,
+        );
+        _plans[existingIdx] = merged;
+        _journal.syncPlanConfig(merged);
+        updatedCount++;
+        importedPlanNames.add(merged.name);
+      } else {
+        final fresh = BackupPlan(
+          id: rawPlan.id,
+          name: rawPlan.name,
+          sourcePaths: rawPlan.isSftpPlan
+              ? rawPlan.sourcePaths
+                  .map(SftpSourceConfig.normalizeRemotePath)
+                  .toSet()
+                  .toList()
+              : List<String>.from(rawPlan.sourcePaths),
+          sftpSource: rawPlan.sftpSource,
+          excludePatterns: List<String>.from(rawPlan.excludePatterns),
+          retentionPolicyId: effectivePolicyId,
+          schedule: effectiveSchedule,
+          enableCompression: rawPlan.enableCompression,
+          enableDeduplication: rawPlan.enableDeduplication,
+          enableEncryption: rawPlan.enableEncryption,
+          encryptionSaltBase64: rawPlan.enableEncryption ? rawPlan.encryptionSaltBase64 : null,
+          encryptionVerifierBase64:
+              rawPlan.enableEncryption ? rawPlan.encryptionVerifierBase64 : null,
+          autoReclamation: rawPlan.autoReclamation,
+          autoVerifyAfterBackup: rawPlan.autoVerifyAfterBackup,
+          enableJournal: rawPlan.isSftpPlan ? false : rawPlan.enableJournal,
+          journalPersistAcrossRestarts:
+              rawPlan.isSftpPlan ? false : rawPlan.journalPersistAcrossRestarts,
+          preservePermissions: rawPlan.preservePermissions,
+          preserveAcl: rawPlan.isSftpPlan ? false : rawPlan.preserveAcl,
+          preserveXattrs: rawPlan.isSftpPlan ? false : rawPlan.preserveXattrs,
+          preserveLinks: rawPlan.preserveLinks,
+          ignoreVanishedFiles: rawPlan.ignoreVanishedFiles,
+          preBackupCommand: rawPlan.preBackupCommand,
+          postBackupCommand: rawPlan.postBackupCommand,
+          runHooksLocallyOnSftp: rawPlan.runHooksLocallyOnSftp,
+          deviceName: deviceName,
+          enabled: rawPlan.enabled,
+          paused: rawPlan.paused,
+          pausedUntil: rawPlan.pausedUntil,
+          createdAt: DateTime.now(),
+          lastStatus: 'Importado desde configuración (${bundle.sourceDeviceName})',
+        );
+        _plans.add(fresh);
+        importedCount++;
+        importedPlanNames.add(fresh.name);
+      }
+    }
+
+    if (importedCount > 0 || updatedCount > 0 || importedPoliciesCount > 0) {
+      await _saveConfig();
+      notifyListeners();
+    }
+
+    _log(
+      '[BACKUP] Configuración importada desde «${bundle.sourceDeviceName}»: '
+      '$importedCount nuevos, $updatedCount actualizados, $skippedCount omitidos, '
+      '$importedPoliciesCount políticas nuevas.',
+    );
+
+    return BackupConfigImportResult(
+      importedCount: importedCount,
+      updatedCount: updatedCount,
+      skippedCount: skippedCount,
+      importedPoliciesCount: importedPoliciesCount,
+      importedPlanNames: List.unmodifiable(importedPlanNames),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
   // Gestión de Planes de Backup y Cifrado AES-256-GCM
   // ---------------------------------------------------------------------------
 
@@ -1825,17 +2195,187 @@ class BackupManager extends ChangeNotifier {
     return normalized;
   }
 
+  /// Retira un plan activo al **Histórico** (solo lectura / restauración):
+  /// - Marca todas sus versiones activas como **inactivas** con fecha actual para que empiece a
+  ///   contar su política de retención.
+  /// - Detiene copias futuras y el diario de cambios (Journal).
+  /// - Persiste `retiredAt` tanto en local como en `plan.json` de Google Drive.
+  /// Devuelve el número de versiones activas pasadas a inactivas.
+  Future<int> retirePlan(
+    String planId, {
+    String? password,
+    DateTime? nowOverride,
+  }) async {
+    if (_isRunning) {
+      throw StateError('Hay otra operación de backup en curso.');
+    }
+    final plan = planById(planId);
+    if (plan == null) throw StateError('Plan no encontrado: $planId');
+    if (plan.isRetired) return 0;
+    final backend = backendProvider();
+    if (backend == null) {
+      throw StateError('Google Drive no está conectado.');
+    }
+
+    final secretKey =
+        plan.enableEncryption ? await _resolveKeyForPlan(plan, password: password) : null;
+    final startedAt = DateTime.now();
+    final sw = Stopwatch()..start();
+
+    _isRunning = true;
+    _activeRunOperationLabel = 'Retirando a histórico';
+    _progress = BackupProgress(
+      planId: planId,
+      phase: 'Pasando versiones activas a inactivas…',
+    );
+    notifyListeners();
+
+    try {
+      final catalog = await _loadOrInitCatalog(plan, backend);
+      final versionIndex = await _loadOrInitVersionIndex(plan, catalog, backend, secretKey);
+      final now = (nowOverride ?? DateTime.now()).toUtc();
+      var deactivatedCount = 0;
+
+      for (final list in versionIndex.versionsByPath.values) {
+        for (var i = 0; i < list.length; i++) {
+          final v = list[i];
+          if (!v.isActive) continue;
+          list[i] = v.copyWith(deactivatedAt: now, deletedInSource: true);
+          deactivatedCount++;
+        }
+      }
+
+      if (deactivatedCount > 0) {
+        await _saveAndUploadVersionIndex(plan, catalog, versionIndex, backend, secretKey);
+        await _uploadCatalog(plan, catalog, backend);
+      }
+
+      _journal.removePlan(planId);
+      _loggedLockedPlanIds.remove(planId);
+      _loggedLockedPlanIds.remove('sftp:$planId');
+      _loggedLockedPlanIds.remove('retired:$planId');
+
+      final idx = _plans.indexWhere((p) => p.id == planId);
+      final policy = policyById(plan.retentionPolicyId);
+      if (idx >= 0) {
+        _plans[idx] = _plans[idx].copyWith(
+          retiredAt: now,
+          enabled: false,
+          schedule: BackupSchedule.manual,
+          paused: false,
+          clearPausedUntil: true,
+          clearLastError: true,
+          clearLastRetentionCheckAt: true,
+          lastStatus: deactivatedCount > 0
+              ? 'Retirado a histórico · $deactivatedCount versiones pasadas a inactivas'
+              : 'Retirado a histórico (solo lectura)',
+        );
+        await _saveConfig();
+        await _uploadPlanManifest(_plans[idx], backend);
+      }
+
+      final retentionDesc = policy.isUnlimited
+          ? 'política «${policy.name}» (sin caducidad automática)'
+          : 'política «${policy.name}»';
+      await _recordEvent(
+        planId: planId,
+        planName: plan.name,
+        kind: BackupEventKind.retirePlan,
+        status: BackupEventStatus.success,
+        startedAt: startedAt,
+        stopwatch: sw,
+        summary: deactivatedCount > 0
+            ? 'Plan retirado al histórico: $deactivatedCount versiones pasadas a inactivas ($retentionDesc).'
+            : 'Plan retirado al histórico en modo solo lectura ($retentionDesc).',
+        filesCount: deactivatedCount,
+      );
+      _log(
+        '[BACKUP] Plan «${plan.name}» retirado al histórico '
+        '($deactivatedCount versiones pasadas a inactivas).',
+      );
+      return deactivatedCount;
+    } catch (e) {
+      await _recordEvent(
+        planId: planId,
+        planName: plan.name,
+        kind: BackupEventKind.retirePlan,
+        status: BackupEventStatus.failed,
+        startedAt: startedAt,
+        stopwatch: sw,
+        summary: 'Error retirando el plan al histórico.',
+        errorDetail: '$e',
+      );
+      rethrow;
+    } finally {
+      _activeRunOperationLabel = null;
+      _isRunning = false;
+      _progress = null;
+      notifyListeners();
+    }
+  }
+
+  /// Reactiva un plan previamente retirado al histórico para volver a usarlo como plan activo
+  /// (entra en programación Manual por seguridad).
+  Future<BackupPlan> reactivatePlan(String planId) async {
+    final idx = _plans.indexWhere((p) => p.id == planId);
+    if (idx < 0) throw StateError('Plan no encontrado: $planId');
+    final current = _plans[idx];
+    if (!current.isRetired) return current;
+
+    final reactivated = current.copyWith(
+      clearRetiredAt: true,
+      clearLastRetentionCheckAt: true,
+      enabled: true,
+      schedule: BackupSchedule.manual,
+      lastStatus: 'Reactivado desde histórico (modo Manual)',
+    );
+    _plans[idx] = reactivated;
+    _loggedLockedPlanIds.remove('retired:$planId');
+    _journal.syncPlanConfig(reactivated);
+    await _saveConfig();
+
+    final backend = backendProvider();
+    if (backend != null && reactivated.lastSnapshotId != null) {
+      unawaited(_uploadPlanManifest(reactivated, backend));
+    }
+    _log('[BACKUP] Plan «${reactivated.name}» reactivado desde el histórico.');
+    notifyListeners();
+    return reactivated;
+  }
+
   Future<void> deletePlan(String planId, {bool deleteRemoteData = false}) async {
     final removedPlan = planById(planId);
+    var cat = _catalogs.remove(planId);
+    if (deleteRemoteData && cat == null && removedPlan != null) {
+      // Asegurar que tenemos el catálogo (desde disco o Drive) para no dejar packs huérfanos en Drive
+      final localCatFile = _localCatalogFile(planId);
+      if (await localCatFile.exists()) {
+        try {
+          final bytes = await localCatFile.readAsBytes();
+          final decoded = utf8.decode(gzip.decode(bytes));
+          cat = BackupCatalog.fromJson(jsonDecode(decoded) as Map<String, dynamic>);
+        } catch (_) {}
+      }
+      if (cat == null) {
+        final backend = backendProvider();
+        if (backend != null) {
+          try {
+            cat = await _loadOrInitCatalog(removedPlan, backend);
+            _catalogs.remove(planId);
+          } catch (_) {}
+        }
+      }
+    }
+
     _plans.removeWhere((p) => p.id == planId);
     _journal.removePlan(planId);
-    final cat = _catalogs.remove(planId);
     _versionIndexes.remove(planId);
     _snapshotFoldersCache.removeWhere((k, _) => k.startsWith('$planId:'));
     _unlockedKeys.remove(planId);
     _rememberedInKeyring.remove(planId);
     _loggedLockedPlanIds.remove(planId);
     _loggedLockedPlanIds.remove('sftp:$planId');
+    _loggedLockedPlanIds.remove('retired:$planId');
     await _keyStore.deleteKey(planId);
     await clearSftpCredentials(planId);
     await _saveConfig();
@@ -2206,7 +2746,7 @@ class BackupManager extends ChangeNotifier {
         for (final id in planIds) ?planById(id),
       ];
     } else {
-      targetPlans = _plans.where(isLocalPlan).toList();
+      targetPlans = _plans.where((p) => !p.isRetired && isLocalPlan(p)).toList();
     }
 
     if (targetPlans.isEmpty) {
@@ -2260,6 +2800,14 @@ class BackupManager extends ChangeNotifier {
           items[i] = items[i].copyWith(
             status: BatchPlanRunStatus.skipped,
             detail: 'Plan eliminado',
+          );
+          publish(active: true);
+          continue;
+        }
+        if (latest.isRetired) {
+          items[i] = items[i].copyWith(
+            status: BatchPlanRunStatus.skipped,
+            detail: 'Plan retirado en histórico',
           );
           publish(active: true);
           continue;
@@ -2357,6 +2905,11 @@ class BackupManager extends ChangeNotifier {
     }
     final plan = planById(planId);
     if (plan == null) throw StateError('Plan de backup no encontrado.');
+    if (plan.isRetired) {
+      throw StateError(
+        'El plan «${plan.name}» está retirado en el histórico. Reactívalo si deseas volver a hacer copias.',
+      );
+    }
 
     final backend = backendProvider();
     if (backend == null) {
@@ -2391,7 +2944,7 @@ class BackupManager extends ChangeNotifier {
       AuditEntryAction.info,
       plan.isSftpPlan
           ? 'Iniciando backup SFTP del plan «${plan.name}» (${plan.sftpSource!.endpointLabel} · ${plan.sourcePaths.length} rutas remotas).'
-          : 'Iniciando backup del plan «${plan.name}» (${plan.sourcePaths.length} carpetas origen).',
+          : 'Iniciando backup del plan «${plan.name}» (${plan.sourcePaths.length} ${plan.sourcePaths.length == 1 ? 'ruta origen' : 'rutas origen'}).',
     );
 
     _isRunning = true;
@@ -3479,15 +4032,90 @@ class BackupManager extends ChangeNotifier {
 
         _progress = BackupProgress(
           planId: planId,
-          phase: 'Escaneando carpetas locales…',
+          phase: 'Escaneando carpetas y archivos locales…',
           canCancel: true,
         );
         notifyListeners();
 
         final rootMappings = computeBackupRootMappings(plan.sourcePaths);
         for (final mapping in rootMappings) {
+          await _waitIfPaused(audit, checkCancel: true);
           final rawRoot = mapping.sourceRoot;
           final rootPrefix = mapping.rootPrefix;
+          final rootType = await FileSystemEntity.type(rawRoot, followLinks: false);
+          if (rootType == FileSystemEntityType.notFound) continue;
+
+          // 1) Enlace simbólico individual configurado directamente como ruta origen local
+          if (rootType == FileSystemEntityType.link) {
+            if (plan.enableJournal) {
+              _journal.watchDirectoryDuringScan(planId, p.dirname(rawRoot));
+            }
+            final name = p.basename(rawRoot);
+            if (_matchesExcludePattern(rootPrefix, name, plan.excludePatterns)) {
+              excludedCount++;
+              audit.add(AuditEntryAction.excluded, 'Excluido por patrón del plan', path: rootPrefix);
+              continue;
+            }
+            if (!plan.preserveLinks) continue;
+            try {
+              final link = Link(rawRoot);
+              final target = await link.target();
+              final stat = await link.stat();
+              scannedFiles.add((
+                relPath: rootPrefix,
+                sourceRoot: rawRoot,
+                absPath: rawRoot,
+                file: null,
+                symlinkTarget: target,
+                size: 0,
+                modifiedAt: stat.modified.toUtc(),
+                mode: stat.mode,
+                uid: null,
+                gid: null,
+                isRemoteSftp: false,
+              ));
+            } catch (e) {
+              audit.add(AuditEntryAction.warning, 'No se pudo leer enlace simbólico: $e', path: rootPrefix);
+            }
+            continue;
+          }
+
+          // 2) Fichero individual regular configurado directamente como ruta origen local
+          if (rootType == FileSystemEntityType.file) {
+            if (plan.enableJournal) {
+              _journal.watchDirectoryDuringScan(planId, p.dirname(rawRoot));
+            }
+            final name = p.basename(rawRoot);
+            if (_matchesExcludePattern(rootPrefix, name, plan.excludePatterns)) {
+              excludedCount++;
+              audit.add(AuditEntryAction.excluded, 'Excluido por patrón del plan', path: rootPrefix);
+              continue;
+            }
+            try {
+              final file = File(rawRoot);
+              final stat = await file.stat();
+              scannedFiles.add((
+                relPath: rootPrefix,
+                sourceRoot: rawRoot,
+                absPath: rawRoot,
+                file: file,
+                symlinkTarget: null,
+                size: stat.size,
+                modifiedAt: stat.modified.toUtc(),
+                mode: stat.mode,
+                uid: null,
+                gid: null,
+                isRemoteSftp: false,
+              ));
+              totalBytesToInspect += stat.size;
+            } catch (e) {
+              audit.add(AuditEntryAction.warning, 'No se pudo leer archivo origen: $e', path: rootPrefix);
+            }
+            continue;
+          }
+
+          if (rootType != FileSystemEntityType.directory) continue;
+
           final rootDir = Directory(rawRoot);
           if (!await rootDir.exists()) continue;
 
@@ -5825,10 +6453,26 @@ class BackupManager extends ChangeNotifier {
   // Panel de Salud del Backup
   // ---------------------------------------------------------------------------
 
-  /// Evalúa el estado de protección de todos los planes de backup de un vistazo.
+  /// Evalúa el estado de protección de todos los planes activos de backup de un vistazo
+  /// (los planes retirados en el histórico se excluyen de alertas y errores).
   BackupGlobalHealth computeHealthReport({DateTime? now}) {
     final current = (now ?? DateTime.now()).toUtc();
-    if (_plans.isEmpty) {
+    final activeList = _plans.where((p) => !p.isRetired).toList();
+    if (activeList.isEmpty) {
+      if (_plans.isNotEmpty) {
+        final retiredCount = _plans.length;
+        return BackupGlobalHealth(
+          overallLevel: BackupHealthLevel.warning,
+          protectedPlansCount: 0,
+          warningPlansCount: 0,
+          criticalPlansCount: 0,
+          planStatuses: const [],
+          headline: 'Sin planes de backup activos',
+          summary: retiredCount == 1
+              ? 'Tienes 1 plan retirado en el histórico (solo lectura). Crea un plan nuevo si deseas proteger carpetas actuales.'
+              : 'Tienes $retiredCount planes retirados en el histórico (solo lectura). Crea un plan nuevo si deseas proteger carpetas actuales.',
+        );
+      }
       return const BackupGlobalHealth(
         overallLevel: BackupHealthLevel.warning,
         protectedPlansCount: 0,
@@ -5845,7 +6489,7 @@ class BackupManager extends ChangeNotifier {
     var warningCount = 0;
     var criticalCount = 0;
 
-    for (final plan in _plans) {
+    for (final plan in activeList) {
       final cat = _catalogs[plan.id];
       final snapCount = cat?.snapshots.length ?? 0;
       final storedBytes = cat?.packs.values.fold<int>(0, (s, p) => s + p.sizeBytes) ?? 0;
@@ -5861,11 +6505,11 @@ class BackupManager extends ChangeNotifier {
         if (next.index > level.index) level = next;
       }
 
-      // 1. Verificar si las carpetas origen locales existen (solo para planes locales de este equipo)
+      // 1. Verificar si las rutas origen locales (carpetas o archivos) existen (solo para planes locales de este equipo)
       final missingSources = <String>[];
       if (isLocalPlan(plan) && !plan.isSftpPlan) {
         for (final src in plan.sourcePaths) {
-          if (!Directory(src).existsSync()) {
+          if (FileSystemEntity.typeSync(src, followLinks: false) == FileSystemEntityType.notFound) {
             missingSources.add(src);
           }
         }
@@ -5873,8 +6517,8 @@ class BackupManager extends ChangeNotifier {
           raiseLevel(BackupHealthLevel.critical);
           issues.add(
             missingSources.length == 1
-                ? 'Carpeta origen no encontrada: ${missingSources.first}'
-                : '${missingSources.length} carpetas origen no encontradas en este equipo.',
+                ? 'Ruta origen no encontrada: ${missingSources.first}'
+                : '${missingSources.length} rutas origen no encontradas en este equipo.',
           );
           recommendations.add('Revisa la ruta o conecta el disco externo del plan.');
         }
@@ -6057,10 +6701,12 @@ class BackupManager extends ChangeNotifier {
     _activeRunOperationLabel = 'Retención';
     _progress = BackupProgress(planId: planId, phase: 'Evaluando versiones inactivas…');
     notifyListeners();
+    var shouldAutoDeleteRetired = false;
+    late RetentionRunResult res;
     try {
       final catalog = await _loadOrInitCatalog(plan, backend);
       final versionIndex = await _loadOrInitVersionIndex(plan, catalog, backend, secretKey);
-      final res = await _applyRetentionInternal(
+      res = await _applyRetentionInternal(
         plan: plan,
         catalog: catalog,
         versionIndex: versionIndex,
@@ -6070,6 +6716,22 @@ class BackupManager extends ChangeNotifier {
         compactionDeadThreshold: compactionDeadThreshold,
         maxPacksToCompact: maxPacksToCompact,
       );
+
+      final checkTime = (nowOverride ?? DateTime.now()).toUtc();
+      final pIdx = _plans.indexWhere((p) => p.id == planId);
+      if (pIdx >= 0) {
+        _plans[pIdx] = _plans[pIdx].copyWith(lastRetentionCheckAt: checkTime);
+        await _saveConfig();
+      }
+
+      shouldAutoDeleteRetired = plan.isRetired && res.keptVersionsCount == 0;
+      final policy = policyById(plan.retentionPolicyId);
+      final eventSummary = shouldAutoDeleteRetired
+          ? 'Plan histórico «${plan.name}» expirado completamente según política «${policy.name}» (${res.expiredVersionsCount} versiones caducadas). Datos restantes enviados a la papelera de Drive y plan eliminado.'
+          : (res.expiredVersionsCount == 0
+              ? 'Sin versiones caducadas (${res.keptVersionsCount} vigentes).'
+              : '${res.expiredVersionsCount} inactivas caducadas · ${res.removedPackIds.length + res.compactedPackIds.length} packs reclamados.');
+
       await _recordEvent(
         planId: planId,
         planName: plan.name,
@@ -6077,13 +6739,10 @@ class BackupManager extends ChangeNotifier {
         status: BackupEventStatus.success,
         startedAt: startedAt,
         stopwatch: sw,
-        summary: res.expiredVersionsCount == 0
-            ? 'Sin versiones caducadas (${res.keptVersionsCount} vigentes).'
-            : '${res.expiredVersionsCount} inactivas caducadas · ${res.removedPackIds.length + res.compactedPackIds.length} packs reclamados.',
+        summary: eventSummary,
         filesCount: res.expiredVersionsCount,
         savedBytes: res.reclaimedBytes,
       );
-      return res;
     } catch (e) {
       await _recordEvent(
         planId: planId,
@@ -6102,6 +6761,15 @@ class BackupManager extends ChangeNotifier {
       _progress = null;
       notifyListeners();
     }
+
+    if (shouldAutoDeleteRetired) {
+      _log(
+        '[BACKUP] Plan histórico «${plan.name}» sin versiones vigentes tras retención; '
+        'enviando metadatos restantes a la papelera de Drive y eliminando plan.',
+      );
+      await deletePlan(planId, deleteRemoteData: true);
+    }
+    return res;
   }
 
   Future<RetentionRunResult> _applyRetentionInternal({

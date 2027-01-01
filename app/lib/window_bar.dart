@@ -57,8 +57,89 @@ void updateSystemTray({required TrayStatus status, required String tooltip}) {
 typedef WindowRestoredCallback = void Function();
 WindowRestoredCallback? _windowRestoredCallback;
 
+typedef DesktopActionCallback = void Function(String action, String payload);
+DesktopActionCallback? _desktopActionCallback;
+
 void setOnWindowRestored(WindowRestoredCallback? callback) {
   _windowRestoredCallback = callback;
+}
+
+void setOnDesktopActionRequested(DesktopActionCallback? callback) {
+  _desktopActionCallback = callback;
+}
+
+({String action, String payload})? parseDesktopActionSpec(String? raw) {
+  if (raw == null || raw.isEmpty) return null;
+  final idx = raw.indexOf(':');
+  if (idx <= 0) return null;
+  final action = raw.substring(0, idx).trim();
+  if (action.isEmpty) return null;
+  final payload = raw.substring(idx + 1).trim();
+  return (action: action, payload: payload);
+}
+
+/// Si CucuDrive se inició desde Nautilus con una acción CLI (`--versions`, `--open-web`,
+/// `--copy-link`, `--exclude-folder`, `--sync-now`), devuelve y limpia esa acción pendiente.
+Future<({String action, String payload})?> consumePendingDesktopAction() async {
+  if (!Platform.isLinux) return null;
+  try {
+    final res = await _channel.invokeMethod<dynamic>('consumePendingDesktopAction');
+    if (res is String) {
+      return parseDesktopActionSpec(res);
+    }
+  } catch (_) {}
+  return null;
+}
+
+/// Copia texto al portapapeles de forma fiable en Linux incluso si la ventana está en segundo plano
+/// (Wayland `wl-copy` / X11 `xclip` / `xsel` + `Clipboard.setData`).
+Future<void> copyTextToDesktopClipboard(String text) async {
+  try {
+    await Clipboard.setData(ClipboardData(text: text));
+  } catch (_) {}
+  if (!Platform.isLinux || Platform.environment.containsKey('FLUTTER_TEST')) return;
+  final isWayland = (Platform.environment['WAYLAND_DISPLAY']?.isNotEmpty ?? false);
+  final candidates = isWayland
+      ? const [
+          ['wl-copy'],
+          ['xclip', '-selection', 'clipboard'],
+          ['xsel', '--clipboard', '--input'],
+        ]
+      : const [
+          ['xclip', '-selection', 'clipboard'],
+          ['xsel', '--clipboard', '--input'],
+          ['wl-copy'],
+        ];
+  for (final cmd in candidates) {
+    try {
+      final proc = await Process.start(cmd.first, cmd.sublist(1));
+      proc.stdin.write(text);
+      await proc.stdin.close();
+      final code = await proc.exitCode.timeout(const Duration(seconds: 2), onTimeout: () => 1);
+      if (code == 0) return;
+    } catch (_) {}
+  }
+}
+
+/// Muestra una notificación de escritorio en Linux (best-effort vía `notify-send` / libnotify).
+Future<void> sendDesktopNotification(
+  String title,
+  String body, {
+  String urgency = 'normal',
+}) async {
+  if (!Platform.isLinux || Platform.environment.containsKey('FLUTTER_TEST')) return;
+  try {
+    await Process.run('notify-send', [
+      '-a',
+      'CucuDrive',
+      '-i',
+      'cucu-drive',
+      '-u',
+      urgency,
+      title,
+      body,
+    ]);
+  } catch (_) {}
 }
 
 void _forceFullVisualRepaint() {
@@ -88,6 +169,11 @@ void registerTraySyncHandler(
       _forceFullVisualRepaint();
       Future.delayed(const Duration(milliseconds: 50), _forceFullVisualRepaint);
       Future.delayed(const Duration(milliseconds: 150), _forceFullVisualRepaint);
+    } else if (call.method == 'onDesktopActionRequested') {
+      final parsed = parseDesktopActionSpec(call.arguments as String?);
+      if (parsed != null) {
+        _desktopActionCallback?.call(parsed.action, parsed.payload);
+      }
     }
     return null;
   });

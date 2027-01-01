@@ -741,7 +741,7 @@ void main() {
       'Backup ProyectoUI',
     );
     await tester.enterText(
-      find.widgetWithText(TextField, 'Ruta de carpeta'),
+      find.widgetWithText(TextField, 'Ruta de carpeta o archivo'),
       sourceDir.path,
     );
     await tester.tap(find.text('Añadir'));

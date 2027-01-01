@@ -449,6 +449,8 @@ class BackupPlan {
     this.enabled = true,
     this.paused = false,
     this.pausedUntil,
+    this.retiredAt,
+    this.lastRetentionCheckAt,
     required this.createdAt,
     this.lastRunAt,
     this.lastSnapshotId,
@@ -547,6 +549,32 @@ class BackupPlan {
   final bool paused;
   final DateTime? pausedUntil;
 
+  /// Si no es `null`, el plan fue retirado al **Histórico** (solo lectura/restauración):
+  /// no ejecuta copias nuevas, sus versiones activas fueron marcadas como inactivas y
+  /// se auto-elimina cuando expira su política de retención.
+  final DateTime? retiredAt;
+
+  /// Última vez que el planificador evaluó la retención automática sobre este plan.
+  final DateTime? lastRetentionCheckAt;
+
+  bool get isRetired => retiredAt != null;
+
+  /// Fecha estimada en la que caducarán todas las versiones del plan retirado según [policy].
+  /// Devuelve `null` si el plan no está retirado o si la política conserva copias indefinidamente.
+  DateTime? estimatedRetirementExpiry(RetentionPolicy policy) {
+    final retired = retiredAt?.toUtc();
+    if (retired == null || policy.isUnlimited) return null;
+    if (policy.maxVersionsDeleted == 0) return retired;
+    final onlyDays = policy.retainOnlyDays;
+    if (onlyDays == null) return null;
+    final extraDays = policy.retainExtraDays;
+    final keepsExtraIndefinitely = extraDays == null &&
+        (policy.maxVersionsDeleted == null || policy.maxVersionsDeleted! > 1);
+    if (keepsExtraIndefinitely) return null;
+    final maxDays = (extraDays != null && extraDays > onlyDays) ? extraDays : onlyDays;
+    return retired.add(Duration(days: maxDays));
+  }
+
   final DateTime createdAt;
   final DateTime? lastRunAt;
   final String? lastSnapshotId;
@@ -602,6 +630,10 @@ class BackupPlan {
     bool? paused,
     DateTime? pausedUntil,
     bool clearPausedUntil = false,
+    DateTime? retiredAt,
+    bool clearRetiredAt = false,
+    DateTime? lastRetentionCheckAt,
+    bool clearLastRetentionCheckAt = false,
     DateTime? lastRunAt,
     String? lastSnapshotId,
     String? lastStatus,
@@ -647,6 +679,10 @@ class BackupPlan {
       enabled: enabled ?? this.enabled,
       paused: paused ?? this.paused,
       pausedUntil: clearPausedUntil ? null : (pausedUntil ?? this.pausedUntil),
+      retiredAt: clearRetiredAt ? null : (retiredAt ?? this.retiredAt),
+      lastRetentionCheckAt: clearLastRetentionCheckAt
+          ? null
+          : (lastRetentionCheckAt ?? this.lastRetentionCheckAt),
       createdAt: createdAt,
       lastRunAt: lastRunAt ?? this.lastRunAt,
       lastSnapshotId: lastSnapshotId ?? this.lastSnapshotId,
@@ -689,6 +725,9 @@ class BackupPlan {
         'enabled': enabled,
         'paused': paused,
         'pausedUntil': pausedUntil?.toUtc().toIso8601String(),
+        if (retiredAt != null) 'retiredAt': retiredAt!.toUtc().toIso8601String(),
+        if (lastRetentionCheckAt != null)
+          'lastRetentionCheckAt': lastRetentionCheckAt!.toUtc().toIso8601String(),
         'createdAt': createdAt.toIso8601String(),
         'lastRunAt': lastRunAt?.toIso8601String(),
         'lastSnapshotId': lastSnapshotId,
@@ -742,6 +781,8 @@ class BackupPlan {
       enabled: json['enabled'] as bool? ?? true,
       paused: json['paused'] as bool? ?? false,
       pausedUntil: DateTime.tryParse(json['pausedUntil'] as String? ?? ''),
+      retiredAt: DateTime.tryParse(json['retiredAt'] as String? ?? ''),
+      lastRetentionCheckAt: DateTime.tryParse(json['lastRetentionCheckAt'] as String? ?? ''),
       createdAt: DateTime.tryParse(json['createdAt'] as String? ?? '') ?? DateTime.now(),
       lastRunAt: DateTime.tryParse(json['lastRunAt'] as String? ?? ''),
       lastSnapshotId: json['lastSnapshotId'] as String?,
@@ -1829,7 +1870,8 @@ enum BackupEventKind {
   retention('event.kind.retention', 'Retención y Reclamation'),
   deactivate('event.kind.deactivate', 'Desactivación por fecha'),
   purge('event.kind.purge', 'Purga manual'),
-  importPlan('event.kind.restore', 'Importación desde Drive');
+  importPlan('event.kind.restore', 'Importación desde Drive'),
+  retirePlan('event.kind.deactivate', 'Plan retirado a histórico');
 
   const BackupEventKind(this._i18nKey, this._defaultLabel);
   final String _i18nKey;
@@ -1841,6 +1883,9 @@ enum BackupEventKind {
     }
     if (this == BackupEventKind.verify) {
       return CucuI18n.instance.isSpanish ? 'Verificación de integridad' : 'Integrity verification';
+    }
+    if (this == BackupEventKind.retirePlan) {
+      return CucuI18n.instance.isSpanish ? 'Plan retirado a histórico' : 'Plan retired to history';
     }
     return tr(_i18nKey, null, _defaultLabel);
   }
@@ -2055,4 +2100,54 @@ class BackupExecutionEvent {
       reviewed: json['reviewed'] as bool? ?? false,
     );
   }
+}
+
+/// Paquete portable de configuración de planes de backup y políticas personalizadas
+/// para migración o reinstalación de equipo (nunca incluye contraseñas ni claves privadas).
+class BackupConfigBundle {
+  const BackupConfigBundle({
+    required this.schemaVersion,
+    required this.exportedAt,
+    required this.sourceDeviceName,
+    required this.customPolicies,
+    required this.plans,
+  });
+
+  static const String formatId = 'cucudrive-backup-config';
+  static const int currentSchemaVersion = 1;
+
+  final int schemaVersion;
+  final DateTime exportedAt;
+  final String sourceDeviceName;
+  final List<RetentionPolicy> customPolicies;
+  final List<BackupPlan> plans;
+
+  RetentionPolicy? policyById(String policyId) {
+    for (final p in customPolicies) {
+      if (p.id == policyId) return p;
+    }
+    for (final p in RetentionPolicy.builtInPolicies) {
+      if (p.id == policyId) return p;
+    }
+    return null;
+  }
+}
+
+/// Resultado de importar un archivo de configuración de planes de backup.
+class BackupConfigImportResult {
+  const BackupConfigImportResult({
+    required this.importedCount,
+    required this.updatedCount,
+    required this.skippedCount,
+    required this.importedPoliciesCount,
+    required this.importedPlanNames,
+  });
+
+  final int importedCount;
+  final int updatedCount;
+  final int skippedCount;
+  final int importedPoliciesCount;
+  final List<String> importedPlanNames;
+
+  int get totalApplied => importedCount + updatedCount;
 }

@@ -247,6 +247,16 @@ class AppState extends ChangeNotifier {
   int _localTrashBytes = 0;
   int _localTrashFileCount = 0;
   int _localTrashRetentionDays = 30;
+  bool _notifyDesktopEnabled = true;
+  bool _notifyMassDeleteShield = true;
+  bool _notifyBackupFailures = true;
+  bool _notifyConflicts = true;
+  bool _notifyQuotaHigh = true;
+  bool _excludeFromGnomeIndexer = false;
+  DateTime? _lastQuotaHighNotifiedAt;
+
+  /// Inyectable en tests para verificar envíos de notificaciones nativas de escritorio.
+  Future<void> Function(String title, String body, {String urgency})? desktopNotificationSender;
   bool _isEmptyingLocalTrash = false;
   bool _isScanningLocalTrash = false;
   bool _isPurgingLocalTrash = false;
@@ -278,6 +288,113 @@ class AppState extends ChangeNotifier {
   int get localTrashBytes => _localTrashBytes;
   int get localTrashFileCount => _localTrashFileCount;
   int get localTrashRetentionDays => _localTrashRetentionDays;
+  bool get notifyDesktopEnabled => _notifyDesktopEnabled;
+  bool get notifyMassDeleteShield => _notifyMassDeleteShield;
+  bool get notifyBackupFailures => _notifyBackupFailures;
+  bool get notifyConflicts => _notifyConflicts;
+  bool get notifyQuotaHigh => _notifyQuotaHigh;
+  bool get excludeFromGnomeIndexer => _excludeFromGnomeIndexer;
+
+  /// Crea o elimina `.trackerignore` en la carpeta sincronizada para que `localsearch-3` (GNOME)
+  /// no indexe `~/CucuDrive` ni dispare picos de CPU al sincronizar o limpiar archivos.
+  Future<void> _syncGnomeTrackerIgnoreFile({String? syncPathOverride}) async {
+    if (!Platform.isLinux || _uploadOnlyMode) return;
+    final dirPath = syncPathOverride ?? _localSyncPath;
+    if (dirPath.trim().isEmpty) return;
+    final marker = File(p.join(dirPath, '.trackerignore'));
+    try {
+      if (_excludeFromGnomeIndexer) {
+        final dir = Directory(dirPath);
+        if (await dir.exists() && !await marker.exists()) {
+          await marker.create();
+        }
+      } else {
+        if (await marker.exists()) {
+          await marker.delete();
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> setExcludeFromGnomeIndexer(bool exclude) async {
+    if (_excludeFromGnomeIndexer == exclude) {
+      await _syncGnomeTrackerIgnoreFile();
+      return;
+    }
+    _excludeFromGnomeIndexer = exclude;
+    _saveSettings();
+    await _syncGnomeTrackerIgnoreFile();
+    notifyListeners();
+  }
+
+  void setDesktopNotifications({
+    bool? enabled,
+    bool? massDeleteShield,
+    bool? backupFailures,
+    bool? conflicts,
+    bool? quotaHigh,
+  }) {
+    var changed = false;
+    if (enabled != null && _notifyDesktopEnabled != enabled) {
+      _notifyDesktopEnabled = enabled;
+      changed = true;
+    }
+    if (massDeleteShield != null && _notifyMassDeleteShield != massDeleteShield) {
+      _notifyMassDeleteShield = massDeleteShield;
+      changed = true;
+    }
+    if (backupFailures != null && _notifyBackupFailures != backupFailures) {
+      _notifyBackupFailures = backupFailures;
+      changed = true;
+    }
+    if (conflicts != null && _notifyConflicts != conflicts) {
+      _notifyConflicts = conflicts;
+      changed = true;
+    }
+    if (quotaHigh != null && _notifyQuotaHigh != quotaHigh) {
+      _notifyQuotaHigh = quotaHigh;
+      changed = true;
+    }
+    if (!changed) return;
+    _saveSettings();
+    notifyListeners();
+  }
+
+  Future<void> _emitDesktopNotification({
+    required String title,
+    required String body,
+    String urgency = 'normal',
+    bool force = false,
+  }) async {
+    if (!force && !_notifyDesktopEnabled) return;
+    final sender = desktopNotificationSender;
+    if (sender != null) {
+      await sender(title, body, urgency: urgency);
+      return;
+    }
+    await sendDesktopNotification(title, body, urgency: urgency);
+  }
+
+  /// Envía notificación nativa del escritorio cuando falla un backup programado (local o SFTP).
+  Future<void> notifyBackupFailure(String planName, String errorDetail) async {
+    if (!_notifyDesktopEnabled || !_notifyBackupFailures) return;
+    final shortErr = errorDetail.length > 140 ? '${errorDetail.substring(0, 137)}…' : errorDetail;
+    await _emitDesktopNotification(
+      title: 'CucuDrive · Error en backup «$planName»',
+      body: shortErr,
+      urgency: 'critical',
+    );
+  }
+
+  /// Envía una notificación de prueba inmediata desde Ajustes.
+  Future<void> sendTestDesktopNotification() async {
+    await _emitDesktopNotification(
+      title: 'CucuDrive · Notificaciones activas',
+      body: 'Recibirás avisos importantes de sincronización, backups y cuota en tu escritorio.',
+      urgency: 'normal',
+      force: true,
+    );
+  }
   bool get isEmptyingLocalTrash => _isEmptyingLocalTrash;
   Directory get localTrashDir => _localTrashDir;
 
@@ -852,6 +969,9 @@ class AppState extends ChangeNotifier {
     _loadSettings();
     await CucuI18n.instance.init(supportDir: supportDir, savedCode: _languageCode);
     _loadIndex();
+    if (_excludeFromGnomeIndexer) {
+      unawaited(_syncGnomeTrackerIgnoreFile());
+    }
     _log(
       '[INICIO] CucuDrive v$appVersion (${Platform.operatingSystem}) · '
       'modo=${connectionMode.name}, syncEnabled=$_syncEnabled, uploadOnly=$_uploadOnlyMode',
@@ -1225,6 +1345,24 @@ class AppState extends ChangeNotifier {
         final loadedTrashDays = (raw['localTrashRetentionDays'] as num).toInt();
         _localTrashRetentionDays = loadedTrashDays <= 0 ? 0 : loadedTrashDays.clamp(1, 3650);
       }
+      if (raw['notifyDesktopEnabled'] is bool) {
+        _notifyDesktopEnabled = raw['notifyDesktopEnabled'] as bool;
+      }
+      if (raw['notifyMassDeleteShield'] is bool) {
+        _notifyMassDeleteShield = raw['notifyMassDeleteShield'] as bool;
+      }
+      if (raw['notifyBackupFailures'] is bool) {
+        _notifyBackupFailures = raw['notifyBackupFailures'] as bool;
+      }
+      if (raw['notifyConflicts'] is bool) {
+        _notifyConflicts = raw['notifyConflicts'] as bool;
+      }
+      if (raw['notifyQuotaHigh'] is bool) {
+        _notifyQuotaHigh = raw['notifyQuotaHigh'] as bool;
+      }
+      if (raw['excludeFromGnomeIndexer'] is bool) {
+        _excludeFromGnomeIndexer = raw['excludeFromGnomeIndexer'] as bool;
+      }
       if (raw['oauthConfig'] is Map<String, dynamic>) {
         final loaded = OAuthClientConfig.fromJson(raw['oauthConfig'] as Map<String, dynamic>);
         if (loaded.isValid) {
@@ -1279,6 +1417,12 @@ class AppState extends ChangeNotifier {
         'storageTotalBytes': _storageTotalBytes,
         'storageTrashBytes': _storageTrashBytes,
         'localTrashRetentionDays': _localTrashRetentionDays,
+        'notifyDesktopEnabled': _notifyDesktopEnabled,
+        'notifyMassDeleteShield': _notifyMassDeleteShield,
+        'notifyBackupFailures': _notifyBackupFailures,
+        'notifyConflicts': _notifyConflicts,
+        'notifyQuotaHigh': _notifyQuotaHigh,
+        'excludeFromGnomeIndexer': _excludeFromGnomeIndexer,
         'oauthConfig': _oauthConfig.toJson(),
         'oauthTokens': _oauthTokens?.toJson(),
       };
@@ -1553,6 +1697,7 @@ class AppState extends ChangeNotifier {
     }
     _restartLocalWatcher();
     _updateFolderBadges();
+    unawaited(_syncGnomeTrackerIgnoreFile());
     notifyListeners();
     if (_syncEnabled && connectionMode != ConnectionMode.unconfigured) {
       await synchronizeNow(reason: 'Cambio de carpeta local a $trimmed');
@@ -1635,6 +1780,7 @@ class AppState extends ChangeNotifier {
 
     _restartLocalWatcher();
     _updateFolderBadges();
+    unawaited(_syncGnomeTrackerIgnoreFile());
     notifyListeners();
   }
 
@@ -1674,6 +1820,7 @@ class AppState extends ChangeNotifier {
 
     _restartLocalWatcher();
     _updateFolderBadges();
+    unawaited(_syncGnomeTrackerIgnoreFile());
     notifyListeners();
   }
 
@@ -2314,6 +2461,7 @@ class AppState extends ChangeNotifier {
     _saveSettings();
     _restartLocalWatcher();
     _updateFolderBadges();
+    unawaited(_syncGnomeTrackerIgnoreFile());
     notifyListeners();
   }
 
@@ -2356,6 +2504,27 @@ class AppState extends ChangeNotifier {
     _trashEmptiedPreviousBytes = 0;
     _storageUsedBytes = about.usedBytes;
     _storageTrashBytes = about.trashBytes;
+
+    // Aviso nativo cuando la cuota de Google Drive supera el 90 % (máx. 1 vez cada 24 h)
+    if (_notifyDesktopEnabled &&
+        _notifyQuotaHigh &&
+        _storageTotalBytes > 0 &&
+        (_storageUsedBytes / _storageTotalBytes) >= 0.90) {
+      final now = DateTime.now();
+      if (_lastQuotaHighNotifiedAt == null ||
+          now.difference(_lastQuotaHighNotifiedAt!) >= const Duration(hours: 24)) {
+        _lastQuotaHighNotifiedAt = now;
+        final pct = ((_storageUsedBytes / _storageTotalBytes) * 100).round();
+        unawaited(
+          _emitDesktopNotification(
+            title: 'CucuDrive · Cuota de Google Drive al $pct %',
+            body:
+                'Tu almacenamiento de Google Drive supera el 90 %. Revisa el analizador de espacio o la papelera.',
+            urgency: 'critical',
+          ),
+        );
+      }
+    }
   }
 
   /// Consulta la cuota actual de Google Drive (incluyendo el espacio ocupado en la Papelera).
@@ -4526,6 +4695,265 @@ class AppState extends ChangeNotifier {
     return sorted;
   }
 
+  /// Devuelve la URL de Google Drive Web para un archivo o carpeta sincronizada
+  /// (o para la carpeta raíz de CucuDrive si [entry] es `null`).
+  Uri? driveWebUriForEntry(SyncEntry? entry) {
+    if (entry == null) {
+      final rootId = _activeBackend?.cachedRootFolderId;
+      final cleanRoot = _remoteRootFolderName.trim();
+      if (cleanRoot.isEmpty || cleanRoot == '/') {
+        return Uri.parse('https://drive.google.com/drive/my-drive');
+      }
+      if (rootId != null && rootId.isNotEmpty && rootId != 'root' && rootId != 'simulated_root') {
+        return Uri.parse('https://drive.google.com/drive/folders/$rootId');
+      }
+      return Uri.parse(
+        'https://drive.google.com/drive/search?q=${Uri.encodeComponent(_remoteRootFolderName)}',
+      );
+    }
+    final fileId = entry.driveFileId;
+    if (fileId == null || fileId.isEmpty) return null;
+    return entry.isFolder
+        ? Uri.parse('https://drive.google.com/drive/folders/$fileId')
+        : Uri.parse('https://drive.google.com/file/d/$fileId/view');
+  }
+
+  /// Crea o recupera el enlace compartido de Google Drive para [entry].
+  Future<({String url, bool publicShared})> createOrGetShareLinkForEntry(
+    SyncEntry entry, {
+    bool allowEdit = false,
+  }) async {
+    final backend = _activeBackend;
+    if (backend == null) {
+      throw StateError('No hay conexión activa con Google Drive.');
+    }
+    final fileId = entry.driveFileId;
+    if (fileId == null || fileId.isEmpty) {
+      throw StateError('«${entry.name}» aún no tiene un ID sincronizado en Google Drive.');
+    }
+    final res = await backend.createOrGetShareLink(
+      fileId,
+      isFolder: entry.isFolder,
+      allowEdit: allowEdit,
+    );
+    _log(
+      '[COMPARTIR] Enlace obtenido para "${entry.relativePath}" '
+      '(público=${res.publicShared}, editar=$allowEdit): ${res.url}',
+    );
+    return res;
+  }
+
+  /// Lista los permisos y enlaces compartidos activos de [entry] en Google Drive.
+  Future<List<DrivePermissionItem>> listPermissionsForEntry(SyncEntry entry) async {
+    final backend = _activeBackend;
+    if (backend == null) {
+      throw StateError('No hay conexión activa con Google Drive.');
+    }
+    final fileId = entry.driveFileId;
+    if (fileId == null || fileId.isEmpty) {
+      throw StateError('«${entry.name}» aún no tiene un ID sincronizado en Google Drive.');
+    }
+    return backend.listFilePermissions(fileId);
+  }
+
+  /// Revoca un permiso o enlace compartido concreto de [entry] en Google Drive.
+  Future<void> revokePermissionForEntry({
+    required SyncEntry entry,
+    required String permissionId,
+  }) async {
+    final backend = _activeBackend;
+    if (backend == null) {
+      throw StateError('No hay conexión activa con Google Drive.');
+    }
+    final fileId = entry.driveFileId;
+    if (fileId == null || fileId.isEmpty) {
+      throw StateError('«${entry.name}» aún no tiene un ID sincronizado en Google Drive.');
+    }
+    await backend.deleteFilePermission(driveFileId: fileId, permissionId: permissionId);
+    _log('[COMPARTIR] Permiso $permissionId revocado en "${entry.relativePath}".');
+  }
+
+  /// Lista las revisiones históricas conservadas por Google Drive (hasta 30 días o keepForever)
+  /// para un archivo sincronizado.
+  Future<List<DriveFileRevision>> listDriveFileRevisions(SyncEntry entry) async {
+    final backend = _activeBackend;
+    if (backend == null) {
+      throw StateError('No hay conexión activa con Google Drive.');
+    }
+    if (entry.isFolder) {
+      throw ArgumentError('Las carpetas no tienen historial de revisiones en Google Drive.');
+    }
+    final fileId = entry.driveFileId;
+    if (fileId == null || fileId.isEmpty) {
+      throw StateError('Este archivo aún no tiene un ID sincronizado en Google Drive.');
+    }
+    return backend.listFileRevisions(fileId);
+  }
+
+  /// Descarga una revisión histórica concreta de Google Drive en [targetFile] sin sobrescribir
+  /// el archivo sincronizado actual.
+  Future<File> downloadDriveFileRevision({
+    required SyncEntry entry,
+    required DriveFileRevision revision,
+    required File targetFile,
+    void Function(int transferredBytes, int totalBytes)? onProgress,
+  }) async {
+    final backend = _activeBackend;
+    if (backend == null) {
+      throw StateError('No hay conexión activa con Google Drive.');
+    }
+    final fileId = entry.driveFileId;
+    if (fileId == null || fileId.isEmpty) {
+      throw StateError('Este archivo aún no tiene un ID sincronizado en Google Drive.');
+    }
+
+    await backend.downloadFileRevision(
+      driveFileId: fileId,
+      revisionId: revision.id,
+      targetFile: targetFile,
+      expectedSize: revision.size > 0 ? revision.size : null,
+      onProgress: onProgress,
+    );
+
+    _md5Cache.invalidate(targetFile.path);
+    final downloadedMd5 = await _md5Cache.hashFile(targetFile);
+    if (revision.md5Checksum != null &&
+        revision.md5Checksum!.isNotEmpty &&
+        downloadedMd5.toLowerCase() != revision.md5Checksum!.toLowerCase()) {
+      try {
+        await targetFile.delete();
+      } catch (_) {}
+      throw Exception(
+        'Error de integridad al descargar la versión: MD5 ($downloadedMd5) ≠ Drive (${revision.md5Checksum}).',
+      );
+    }
+
+    try {
+      await targetFile.setLastModified(revision.modifiedAt.toLocal());
+    } catch (_) {}
+
+    final sz = (await targetFile.stat()).size;
+    _recordActivity(
+      SyncActivityEvent(
+        timestamp: DateTime.now(),
+        kind: ActivityKind.downloaded,
+        relativePath: entry.relativePath,
+        detail: 'Versión anterior descargada en "${p.basename(targetFile.path)}"',
+        bytes: sz,
+        md5: downloadedMd5,
+      ),
+    );
+    _log(
+      '[REVISIONES] Versión ${revision.id} de "${entry.relativePath}" descargada en ${targetFile.path}.',
+    );
+    notifyListeners();
+    return targetFile;
+  }
+
+  /// Restaura una revisión histórica de Google Drive como la versión vigente del archivo
+  /// (subiéndola de nuevo a Drive para conservar el historial y actualizando la copia local).
+  Future<SyncEntry> restoreDriveFileRevision({
+    required SyncEntry entry,
+    required DriveFileRevision revision,
+    void Function(int transferredBytes, int totalBytes)? onProgress,
+  }) async {
+    final backend = _activeBackend;
+    if (backend == null) {
+      throw StateError('No hay conexión activa con Google Drive.');
+    }
+    final fileId = entry.driveFileId;
+    if (fileId == null || fileId.isEmpty) {
+      throw StateError('Este archivo aún no tiene un ID sincronizado en Google Drive.');
+    }
+
+    final tmpDir = Directory(p.join(supportDir.path, 'tmp_revisions'));
+    await tmpDir.create(recursive: true);
+    final safeBase = entry.name.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+    final tmpFile = File(
+      p.join(tmpDir.path, 'restore_${DateTime.now().microsecondsSinceEpoch}_$safeBase'),
+    );
+
+    try {
+      await backend.downloadFileRevision(
+        driveFileId: fileId,
+        revisionId: revision.id,
+        targetFile: tmpFile,
+        expectedSize: revision.size > 0 ? revision.size : null,
+        onProgress: onProgress,
+      );
+
+      _md5Cache.invalidate(tmpFile.path);
+      final downloadedMd5 = await _md5Cache.hashFile(tmpFile);
+      if (revision.md5Checksum != null &&
+          revision.md5Checksum!.isNotEmpty &&
+          downloadedMd5.toLowerCase() != revision.md5Checksum!.toLowerCase()) {
+        throw Exception(
+          'Error de integridad al restaurar la versión: MD5 ($downloadedMd5) ≠ Drive (${revision.md5Checksum}).',
+        );
+      }
+
+      // Subir la versión restaurada como nueva revisión actual en Google Drive
+      final up = await backend.uploadFile(
+        localFile: tmpFile,
+        relativePath: entry.relativePath,
+        existingDriveId: fileId,
+        remoteRootFolderName: _remoteRootFolderName,
+      );
+
+      final hasLocalMirror = !Platform.isAndroid || !_uploadOnlyMode;
+      if (hasLocalMirror) {
+        _suppressInotifyForPath(entry.relativePath);
+        final localFile = File(p.joinAll([_localSyncPath, ...entry.relativePath.split('/')]));
+        await localFile.parent.create(recursive: true);
+        await tmpFile.copy(localFile.path);
+        try {
+          await localFile.setLastModified(up.modifiedAt);
+        } catch (_) {}
+        _md5Cache.invalidate(localFile.path);
+      }
+
+      final restoredMd5 = up.md5Checksum ?? downloadedMd5;
+      final updatedEntry = SyncEntry(
+        relativePath: entry.relativePath,
+        name: entry.name,
+        isFolder: false,
+        size: up.size,
+        modifiedAt: up.modifiedAt,
+        localModifiedAt: hasLocalMirror ? up.modifiedAt : entry.localModifiedAt,
+        status: SyncItemStatus.synced,
+        driveFileId: up.id,
+        localMd5: hasLocalMirror ? restoredMd5 : entry.localMd5,
+        remoteMd5: restoredMd5,
+        syncedMd5: restoredMd5,
+        lastActionSummary: 'Versión anterior restaurada desde Google Drive',
+        thumbnailLink: entry.thumbnailLink,
+      );
+      _entries[entry.relativePath] = updatedEntry;
+      _invalidateEntriesCache();
+      _saveIndex(immediate: true);
+
+      _recordActivity(
+        SyncActivityEvent(
+          timestamp: DateTime.now(),
+          kind: ActivityKind.downloaded,
+          relativePath: entry.relativePath,
+          detail: 'Versión anterior de Google Drive restaurada (${revision.id})',
+          bytes: up.size,
+          md5: restoredMd5,
+        ),
+      );
+      _log(
+        '[REVISIONES] Restaurada versión ${revision.id} de "${entry.relativePath}" (${up.size} bytes).',
+      );
+      notifyListeners();
+      return updatedEntry;
+    } finally {
+      try {
+        if (await tmpFile.exists()) await tmpFile.delete();
+      } catch (_) {}
+    }
+  }
+
   /// Renombra o mueve un archivo o carpeta (en Google Drive y, si aplica, en el disco local).
   Future<void> renameOrMoveEntry(SyncEntry entry, String newRelPath) async {
     final backend = _activeBackend;
@@ -4707,13 +5135,23 @@ class AppState extends ChangeNotifier {
   }
 
   /// Envía varios archivos y/o carpetas a la papelera de forma segura.
-  Future<int> trashEntries(List<SyncEntry> entries) async {
+  Future<int> trashEntries(
+    List<SyncEntry> entries, {
+    void Function(int processed, int total, SyncEntry current, int freedBytes)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
     final topLevel = _pruneRedundantDescendants(entries);
+    final total = topLevel.length;
     var deleted = 0;
+    var freedBytes = 0;
     for (final entry in topLevel) {
+      if (isCancelled?.call() == true) break;
       final current = _entries[entry.relativePath] ?? entry;
+      onProgress?.call(deleted, total, current, freedBytes);
       await trashEntry(current);
       deleted++;
+      freedBytes += current.size > 0 ? current.size : 0;
+      onProgress?.call(deleted, total, current, freedBytes);
     }
     return deleted;
   }
@@ -6525,12 +6963,26 @@ class AppState extends ChangeNotifier {
       }
 
       // Actualizar el registro del Escudo de Seguridad con los elementos bloqueados en esta pasada
+      final prevBlockedCount =
+          _shieldBlockedRemoteFolderPaths.length + _shieldBlockedRemoteFilePaths.length;
       _shieldBlockedRemoteFolderPaths
         ..clear()
         ..addAll(currentBlockedFolders);
       _shieldBlockedRemoteFilePaths
         ..clear()
         ..addAll(currentBlockedFiles);
+      final newBlockedCount =
+          _shieldBlockedRemoteFolderPaths.length + _shieldBlockedRemoteFilePaths.length;
+      if (newBlockedCount > 0 && newBlockedCount > prevBlockedCount && _notifyMassDeleteShield) {
+        unawaited(
+          _emitDesktopNotification(
+            title: 'CucuDrive · Escudo contra borrado masivo activado',
+            body:
+                'Se bloquearon $newBlockedCount elementos para evitar un borrado accidental en Google Drive. Ábrelo para confirmar o restaurar.',
+            urgency: 'critical',
+          ),
+        );
+      }
 
       // Guardamos ya el índice con todos los hashes MD5 locales detectados antes de iniciar
       // las transferencias de red, para no recalcular MD5 nunca aunque se cierre la app.
@@ -6875,6 +7327,15 @@ class AppState extends ChangeNotifier {
         md5: newMd5,
       ),
     );
+    if (_notifyConflicts) {
+      unawaited(
+        _emitDesktopNotification(
+          title: 'CucuDrive · Conflicto de archivo detectado',
+          body:
+              '«${p.basename(relPath)}» cambió en PC y nube. Se conservó una copia local como «${p.basename(conflictRelPath)}».',
+        ),
+      );
+    }
 
     return SyncEntry(
       relativePath: relPath,

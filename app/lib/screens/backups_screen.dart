@@ -16,9 +16,11 @@ import '../models.dart';
 import '../sync_engine.dart';
 import '../theme.dart';
 import '../widgets.dart';
+import 'backup_config_transfer_dialog.dart';
 import 'backup_events_view.dart';
 import 'backup_health_panel.dart';
 import 'backup_maintenance_view.dart';
+import 'backup_snapshot_diff_dialog.dart';
 import 'offline_recovery_dialogs.dart';
 import 'drive_trash_ui.dart';
 
@@ -26,6 +28,13 @@ enum _BackupSubTab {
   plans,
   policies,
   maintenance,
+  history,
+}
+
+enum _DeletePlanChoice {
+  retireToHistory,
+  unlinkLocalOnly,
+  deleteRemoteToTrash,
 }
 
 /// Pantalla integrada de Backups para el cliente de escritorio de CucuDrive.
@@ -422,9 +431,9 @@ class _BackupsScreenState extends State<BackupsScreen> {
       );
       return;
     }
-    final localPlans = bm.plans.where(bm.isLocalPlan).toList();
+    final localPlans = bm.activePlans.where(bm.isLocalPlan).toList();
     if (localPlans.isEmpty) {
-      _showSnack('No hay planes de backup configurados en este equipo.', isError: true);
+      _showSnack('No hay planes de backup activos configurados en este equipo.', isError: true);
       return;
     }
 
@@ -551,7 +560,13 @@ class _BackupsScreenState extends State<BackupsScreen> {
     }
     try {
       final res = await bm.applyRetentionAndReclaim(plan.id);
-      if (res.expiredVersionsCount == 0) {
+      if (bm.planById(plan.id) == null) {
+        if (_maintenancePlanId == plan.id) _maintenancePlanId = null;
+        if (_restorePlanId == plan.id) _restorePlanId = null;
+        _showSnack(
+          'Plan histórico «${plan.name}» expirado completamente: datos enviados a la papelera de Drive y plan eliminado.',
+        );
+      } else if (res.expiredVersionsCount == 0) {
         _showSnack(
           'Retención evaluada: todas las versiones (${res.keptVersionsCount}) siguen vigentes (los archivos activos nunca caducan).',
         );
@@ -574,6 +589,19 @@ class _BackupsScreenState extends State<BackupsScreen> {
     setState(() => _restorePlanId = plan.id);
   }
 
+  Future<void> _openSnapshotDiffForPlan(BackupPlan plan) async {
+    if (plan.enableEncryption && !bm.isPlanUnlocked(plan.id)) {
+      final pwd = await _ensurePlanUnlockedIfNeeded(plan);
+      if (pwd == null) return;
+    }
+    if (!mounted) return;
+    await showBackupSnapshotDiffDialog(
+      context,
+      backupManager: bm,
+      plan: plan,
+    );
+  }
+
   Future<void> _openMaintenanceForPlan(BackupPlan plan) async {
     if (plan.enableEncryption && !bm.isPlanUnlocked(plan.id)) {
       final pwd = await _ensurePlanUnlockedIfNeeded(plan);
@@ -584,6 +612,69 @@ class _BackupsScreenState extends State<BackupsScreen> {
       _maintenancePlanId = plan.id;
       _subTab = _BackupSubTab.maintenance;
     });
+  }
+
+  Future<void> _openExportPlansConfigDialog() async {
+    if (bm.plans.isEmpty) {
+      _showSnack('No hay planes de backup configurados para exportar.', isError: true);
+      return;
+    }
+    final res = await showExportBackupPlansDialog(context, backupManager: bm);
+    if (res != null && mounted) {
+      _showSnack(
+        'Configuración exportada (${res.plansCount} ${res.plansCount == 1 ? 'plan' : 'planes'}'
+        '${res.customPoliciesCount > 0 ? ', ${res.customPoliciesCount} políticas' : ''}) en ${res.file.path}',
+      );
+    }
+  }
+
+  Future<void> _openImportPlansConfigFlow() async {
+    final picked = await FilePicker.pickFiles(
+      dialogTitle: 'Selecciona el archivo JSON de configuración de planes de CucuDrive',
+      type: FileType.custom,
+      allowedExtensions: const ['json'],
+    );
+    final filePath = picked.isNotEmpty ? picked.first.path : null;
+    if (filePath == null || filePath.trim().isEmpty || !mounted) return;
+
+    BackupConfigBundle bundle;
+    try {
+      bundle = await BackupManager.parsePlansConfigFile(File(filePath));
+    } catch (e) {
+      if (mounted) {
+        _showSnack('No se pudo leer el archivo de configuración: $e', isError: true);
+      }
+      return;
+    }
+    if (!mounted) return;
+
+    final res = await showImportBackupPlansDialog(
+      context,
+      backupManager: bm,
+      bundle: bundle,
+    );
+    if (res != null && mounted) {
+      final parts = <String>[];
+      if (res.importedCount > 0) {
+        parts.add('${res.importedCount} ${res.importedCount == 1 ? 'nuevo' : 'nuevos'}');
+      }
+      if (res.updatedCount > 0) {
+        parts.add('${res.updatedCount} ${res.updatedCount == 1 ? 'actualizado' : 'actualizados'}');
+      }
+      if (res.skippedCount > 0) {
+        parts.add('${res.skippedCount} ${res.skippedCount == 1 ? 'omitido' : 'omitidos'}');
+      }
+      if (res.importedPoliciesCount > 0) {
+        parts.add(
+          '${res.importedPoliciesCount} ${res.importedPoliciesCount == 1 ? 'política nueva' : 'políticas nuevas'}',
+        );
+      }
+      _showSnack(
+        parts.isEmpty
+            ? 'No se aplicaron cambios en los planes.'
+            : 'Importación completada: ${parts.join(' · ')}.',
+      );
+    }
   }
 
   Future<void> _openDiscoverDialog() async {
@@ -622,53 +713,259 @@ class _BackupsScreenState extends State<BackupsScreen> {
     );
   }
 
+  Future<void> _reactivatePlan(BackupPlan plan) async {
+    try {
+      await bm.reactivatePlan(plan.id);
+      _showSnack('Plan «${plan.name}» reactivado en modo Manual.');
+    } catch (e) {
+      _showSnack('Error reactivando el plan: $e', isError: true);
+    }
+  }
+
   Future<void> _confirmDeletePlan(BackupPlan plan) async {
-    var deleteRemote = false;
-    final confirmed = await showDialog<bool>(
+    final catalog = bm.catalogForPlan(plan.id);
+    final hasSnapshots = (catalog?.snapshots.length ?? 0) > 0 || plan.lastSnapshotId != null;
+    final canRetire = !plan.isRetired && hasSnapshots;
+    final policy = bm.policyById(plan.retentionPolicyId);
+    var selected = canRetire
+        ? _DeletePlanChoice.retireToHistory
+        : _DeletePlanChoice.unlinkLocalOnly;
+
+    final retireSubtitle = policy.isUnlimited
+        ? 'Detiene las copias, pasa las versiones activas a inactivas y oculta el plan en «Histórico» (solo lectura y restauración). Aviso: la política «${policy.name}» es ilimitada y no caducará automáticamente.'
+        : (policy.retainOnlyDays != null
+            ? 'Detiene las copias, pasa las versiones activas a inactivas y oculta el plan en «Histórico» (solo lectura y restauración). Se purgará automáticamente tras ${policy.retainOnlyDays} días según «${policy.name}».'
+            : 'Detiene las copias, pasa las versiones activas a inactivas y oculta el plan en «Histórico» (solo lectura y restauración) aplicando la política «${policy.name}».');
+
+    final choice = await showDialog<_DeletePlanChoice>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDlg) => AlertDialog(
-          title: const Text('Eliminar plan de backup'),
-          content: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 420),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('¿Seguro que deseas eliminar el plan «${plan.name}»?'),
-                const SizedBox(height: 12),
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  value: deleteRemote,
-                  onChanged: (v) => setDlg(() => deleteRemote = v ?? false),
-                  title: const Text('Enviar también los snapshots y packs de Google Drive a la papelera'),
-                  subtitle: const Text('Si no lo marcas, las copias seguirán guardadas en CucuDrive Backups.'),
+        builder: (ctx, setDlg) {
+          final scheme = Theme.of(ctx).colorScheme;
+          final t = Theme.of(ctx).textTheme;
+
+          Widget optionTile({
+            required Key key,
+            required _DeletePlanChoice value,
+            required IconData icon,
+            required Color accent,
+            required String title,
+            required String subtitle,
+            String? badge,
+          }) {
+            final isSelected = selected == value;
+            return InkWell(
+              key: key,
+              borderRadius: BorderRadius.circular(12),
+              onTap: () => setDlg(() => selected = value),
+              child: Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: isSelected
+                      ? accent.withValues(alpha: 0.08)
+                      : scheme.surfaceContainerLowest,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: isSelected
+                        ? accent.withValues(alpha: 0.65)
+                        : scheme.outlineVariant.withValues(alpha: 0.45),
+                    width: isSelected ? 1.5 : 1,
+                  ),
                 ),
-              ],
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Icon(
+                        isSelected
+                            ? Icons.radio_button_checked_rounded
+                            : Icons.radio_button_off_rounded,
+                        size: 20,
+                        color: isSelected ? accent : scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              Icon(icon, size: 17, color: accent),
+                              Text(
+                                title,
+                                style: t.labelLarge?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                  color: value == _DeletePlanChoice.deleteRemoteToTrash
+                                      ? scheme.error
+                                      : scheme.onSurface,
+                                ),
+                              ),
+                              if (badge != null)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                                  decoration: BoxDecoration(
+                                    color: accent.withValues(alpha: 0.14),
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: Text(
+                                    badge,
+                                    style: t.labelSmall?.copyWith(
+                                      color: accent,
+                                      fontWeight: FontWeight.w700,
+                                      fontSize: 10.5,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            subtitle,
+                            style: t.bodySmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                              height: 1.35,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }
+
+          final confirmLabel = switch (selected) {
+            _DeletePlanChoice.retireToHistory => 'Retirar a histórico',
+            _DeletePlanChoice.unlinkLocalOnly => 'Quitar de este PC',
+            _DeletePlanChoice.deleteRemoteToTrash => 'Eliminar y enviar a papelera',
+          };
+
+          return AlertDialog(
+            title: Text(
+              plan.isRetired
+                  ? 'Eliminar plan del histórico'
+                  : 'Eliminar plan de backup',
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('Cancelar'),
+            content: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 480),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      plan.isRetired
+                          ? '¿Qué deseas hacer con el plan histórico «${plan.name}»?'
+                          : 'Elige qué hacer con el plan «${plan.name}» y sus copias en Google Drive:',
+                    ),
+                    const SizedBox(height: 12),
+                    if (canRetire) ...[
+                      optionTile(
+                        key: const Key('delete_plan_option_retire'),
+                        value: _DeletePlanChoice.retireToHistory,
+                        icon: Icons.history_rounded,
+                        accent: cucuBlue,
+                        title: 'Retirar a histórico',
+                        badge: 'Recomendado',
+                        subtitle: retireSubtitle,
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                    optionTile(
+                      key: const Key('delete_plan_option_unlink'),
+                      value: _DeletePlanChoice.unlinkLocalOnly,
+                      icon: Icons.link_off_rounded,
+                      accent: scheme.secondary,
+                      title: 'Quitar solo de este PC (conservar en Drive)',
+                      subtitle:
+                          'Elimina el plan y su caché local, pero deja las copias intactas en «CucuDrive Backups» sin caducidad automática (recuperables con «Recuperar de Drive»).',
+                    ),
+                    const SizedBox(height: 8),
+                    optionTile(
+                      key: const Key('delete_plan_option_trash'),
+                      value: _DeletePlanChoice.deleteRemoteToTrash,
+                      icon: Icons.delete_sweep_outlined,
+                      accent: scheme.error,
+                      title: 'Eliminar ahora y enviar a la papelera de Drive',
+                      subtitle:
+                          'Ignora la política de retención y envía inmediatamente todos los snapshots, packs y metadatos a la papelera de Google Drive.',
+                    ),
+                  ],
+                ),
+              ),
             ),
-            FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('Eliminar plan'),
-            ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(null),
+                child: const Text('Cancelar'),
+              ),
+              FilledButton(
+                key: const Key('delete_plan_confirm_btn'),
+                style: selected == _DeletePlanChoice.deleteRemoteToTrash
+                    ? FilledButton.styleFrom(
+                        backgroundColor: scheme.error,
+                        foregroundColor: scheme.onError,
+                      )
+                    : null,
+                onPressed: () => Navigator.of(ctx).pop(selected),
+                child: Text(confirmLabel),
+              ),
+            ],
+          );
+        },
       ),
     );
-    if (confirmed == true) {
-      await bm.deletePlan(plan.id, deleteRemoteData: deleteRemote);
-      if (_maintenancePlanId == plan.id) {
-        _maintenancePlanId = null;
+
+    if (choice == null || !mounted) return;
+
+    if (choice == _DeletePlanChoice.retireToHistory) {
+      if (appState.connectionMode == ConnectionMode.unconfigured) {
+        _showSnack(
+          'Conecta primero tu cuenta de Google Drive para retirar el plan al histórico.',
+          isError: true,
+        );
+        return;
       }
-      if (_restorePlanId == plan.id) {
-        _restorePlanId = null;
+      if (plan.enableEncryption && !bm.isPlanUnlocked(plan.id)) {
+        final pwd = await _ensurePlanUnlockedIfNeeded(plan);
+        if (pwd == null || !mounted) return;
       }
-      _showSnack('Plan «${plan.name}» eliminado.');
+      try {
+        final deactivated = await bm.retirePlan(plan.id);
+        if (!mounted) return;
+        _showSnack(
+          deactivated > 0
+              ? 'Plan «${plan.name}» retirado a la pestaña Histórico ($deactivated versiones pasadas a inactivas).'
+              : 'Plan «${plan.name}» retirado a la pestaña Histórico.',
+        );
+      } catch (e) {
+        if (mounted) {
+          _showSnack('Error retirando el plan al histórico: $e', isError: true);
+        }
+      }
+      return;
+    }
+
+    final deleteRemote = choice == _DeletePlanChoice.deleteRemoteToTrash;
+    await bm.deletePlan(plan.id, deleteRemoteData: deleteRemote);
+    if (_maintenancePlanId == plan.id) {
+      _maintenancePlanId = null;
+    }
+    if (_restorePlanId == plan.id) {
+      _restorePlanId = null;
+    }
+    if (mounted) {
+      _showSnack(
+        deleteRemote
+            ? 'Plan «${plan.name}» eliminado y datos enviados a la papelera de Google Drive.'
+            : 'Plan «${plan.name}» quitado de este PC (sus copias siguen en Google Drive).',
+      );
     }
   }
 
@@ -733,6 +1030,7 @@ class _BackupsScreenState extends State<BackupsScreen> {
                       onUnlockPlan: _ensurePlanUnlockedIfNeeded,
                       onGoToPlans: () => setState(() => _subTab = _BackupSubTab.plans),
                     ),
+                  _BackupSubTab.history => _buildHistoryTab(context),
                 },
                 const SizedBox(height: 24),
               ],
@@ -748,6 +1046,7 @@ class _BackupsScreenState extends State<BackupsScreen> {
     final t = Theme.of(context).textTheme;
 
     Widget tabButton({
+      Key? key,
       required _BackupSubTab tab,
       required IconData icon,
       required String label,
@@ -755,6 +1054,7 @@ class _BackupsScreenState extends State<BackupsScreen> {
     }) {
       final selected = _subTab == tab;
       return InkWell(
+        key: key,
         borderRadius: BorderRadius.circular(11),
         onTap: () => setState(() => _subTab = tab),
         child: AnimatedContainer(
@@ -820,7 +1120,7 @@ class _BackupsScreenState extends State<BackupsScreen> {
           tab: _BackupSubTab.plans,
           icon: Icons.layers_rounded,
           label: tr('backup.tab_plans'),
-          badge: bm.plans.isNotEmpty ? '${bm.plans.length}' : null,
+          badge: bm.activePlans.isNotEmpty ? '${bm.activePlans.length}' : null,
         ),
         tabButton(
           tab: _BackupSubTab.policies,
@@ -832,6 +1132,13 @@ class _BackupsScreenState extends State<BackupsScreen> {
           tab: _BackupSubTab.maintenance,
           icon: Icons.manage_search_rounded,
           label: tr('backup.tab_maintenance'),
+        ),
+        tabButton(
+          key: const Key('backup_tab_history'),
+          tab: _BackupSubTab.history,
+          icon: Icons.history_rounded,
+          label: 'Histórico',
+          badge: bm.retiredPlans.isNotEmpty ? '${bm.retiredPlans.length}' : null,
         ),
       ],
     );
@@ -875,7 +1182,7 @@ class _BackupsScreenState extends State<BackupsScreen> {
               icon: const Icon(Icons.add_rounded, size: 18),
               label: Text(tr('backup.btn_new_plan')),
             ),
-            if (bm.plans.any(bm.isLocalPlan))
+            if (bm.activePlans.any(bm.isLocalPlan))
               FilledButton.tonalIcon(
                 key: const Key('btn_run_all_backups'),
                 onPressed: (bm.isRunning || bm.isBatchRunning) ? null : _runAllPlansSequentially,
@@ -904,6 +1211,20 @@ class _BackupsScreenState extends State<BackupsScreen> {
                   : () => showOfflineBackupRecoveryDialog(context),
               icon: const Icon(Icons.folder_zip_outlined, size: 18),
               label: const Text('Recuperar offline (Takeout)'),
+            ),
+            if (bm.plans.isNotEmpty)
+              OutlinedButton.icon(
+                key: const Key('btn_export_backup_plans'),
+                onPressed:
+                    (bm.isRunning || bm.isBatchRunning) ? null : _openExportPlansConfigDialog,
+                icon: const Icon(Icons.file_upload_outlined, size: 18),
+                label: const Text('Exportar planes'),
+              ),
+            OutlinedButton.icon(
+              key: const Key('btn_import_backup_plans'),
+              onPressed: (bm.isRunning || bm.isBatchRunning) ? null : _openImportPlansConfigFlow,
+              icon: const Icon(Icons.file_download_outlined, size: 18),
+              label: const Text('Importar planes'),
             ),
           ],
         ),
@@ -970,7 +1291,7 @@ class _BackupsScreenState extends State<BackupsScreen> {
             },
           ),
         ],
-        if (bm.plans.isEmpty)
+        if (bm.activePlans.isEmpty)
           SectionCard(
             margin: const EdgeInsets.symmetric(vertical: 6),
             title: tr('backup.group_this_device', {'device': bm.deviceName.toUpperCase()}),
@@ -1018,6 +1339,11 @@ class _BackupsScreenState extends State<BackupsScreen> {
                           icon: const Icon(Icons.cloud_download_outlined, size: 18),
                           label: Text(tr('backup.btn_recover_drive')),
                         ),
+                        OutlinedButton.icon(
+                          onPressed: _openImportPlansConfigFlow,
+                          icon: const Icon(Icons.file_download_outlined, size: 18),
+                          label: const Text('Importar planes'),
+                        ),
                       ],
                     ),
                   ],
@@ -1064,6 +1390,323 @@ class _BackupsScreenState extends State<BackupsScreen> {
               ],
             ),
       ],
+    );
+  }
+
+  String _formatShortDate(DateTime dt) {
+    final l = dt.toLocal();
+    final dd = l.day.toString().padLeft(2, '0');
+    final mm = l.month.toString().padLeft(2, '0');
+    return '$dd/$mm/${l.year}';
+  }
+
+  Widget _buildHistoryTab(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final t = Theme.of(context).textTheme;
+    final retired = bm.retiredPlans;
+    final lockedExpired = bm.lockedRetiredPlansDueForRetention();
+    final totalRetiredBytes = retired.fold<int>(
+      0,
+      (sum, p) => sum + (bm.catalogForPlan(p.id)?.totalStoredBytes ?? 0),
+    );
+
+    return SectionCard(
+      margin: const EdgeInsets.symmetric(vertical: 6),
+      title: 'Planes retirados (Histórico)',
+      subtitle: retired.isEmpty
+          ? 'Copias en modo solo lectura que se conservan hasta cumplir su política de retención.'
+          : '${retired.length} ${retired.length == 1 ? 'plan en histórico' : 'planes en histórico'} · '
+              '${formatBytes(totalRetiredBytes)} en Drive · Solo lectura y restauración hasta que expire su retención.',
+      trailing: retired.isNotEmpty
+          ? TextButton.icon(
+              onPressed: () => setState(() => _subTab = _BackupSubTab.plans),
+              icon: const Icon(Icons.layers_outlined, size: 16),
+              label: const Text('Ver planes activos'),
+            )
+          : null,
+      children: [
+        if (retired.isEmpty)
+          Padding(
+            padding: const EdgeInsets.all(28),
+            child: Column(
+              children: [
+                Icon(
+                  Icons.history_rounded,
+                  size: 42,
+                  color: scheme.onSurfaceVariant.withValues(alpha: 0.65),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  'No hay planes retirados en el histórico',
+                  style: t.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 6),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 460),
+                  child: Text(
+                    'Cuando elijas «Eliminar plan → Retirar a histórico», el plan dejará de hacer copias nuevas, '
+                    'sus versiones pasarán a inactivas y aparecerá aquí para poder restaurarlo hasta que caduque su política de retención.',
+                    style: t.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.4),
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                OutlinedButton.icon(
+                  onPressed: () => setState(() => _subTab = _BackupSubTab.plans),
+                  icon: const Icon(Icons.arrow_back_rounded, size: 17),
+                  label: const Text('Volver a Planes'),
+                ),
+              ],
+            ),
+          )
+        else ...[
+          if (lockedExpired.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
+              child: Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: cucuBeak.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: cucuBeak.withValues(alpha: 0.35)),
+                ),
+                child: Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      '${lockedExpired.map((p) => p.name).join(', ')} ya cumplió su retención y necesita desbloqueo para limpiar sus packs.',
+                      style: t.bodySmall?.copyWith(color: scheme.onSurface),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: bm.isRunning
+                          ? null
+                          : () => _applyRetentionForPlan(lockedExpired.first),
+                      icon: const Icon(Icons.lock_open_rounded, size: 16),
+                      label: const Text('Desbloquear y purgar'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          for (var i = 0; i < retired.length; i++) ...[
+            if (i > 0)
+              Divider(
+                height: 1,
+                color: scheme.outlineVariant.withValues(alpha: 0.28),
+              ),
+            _buildRetiredPlanTile(context, retired[i]),
+          ],
+        ],
+      ],
+    );
+  }
+
+  Widget _buildRetiredPlanTile(BuildContext context, BackupPlan plan) {
+    final scheme = Theme.of(context).colorScheme;
+    final t = Theme.of(context).textTheme;
+    final policy = bm.policyById(plan.retentionPolicyId);
+    final catalog = bm.catalogForPlan(plan.id);
+    final snapCount = catalog?.snapshots.length ?? 0;
+    final inactiveVers = catalog?.inactiveVersionsCount ?? 0;
+    final stored = catalog?.totalStoredBytes ?? 0;
+    final busy = bm.isRunning || bm.isBatchRunning;
+    final nowUtc = DateTime.now().toUtc();
+    final expiry = plan.estimatedRetirementExpiry(policy);
+    final isExpiredPending = expiry != null && !nowUtc.isBefore(expiry);
+    final deviceLabel = bm.deviceLabelForPlan(plan);
+
+    final String expiryLabel;
+    final Color expiryColor;
+    if (expiry == null) {
+      expiryLabel = 'Sin caducidad automática (${policy.name})';
+      expiryColor = scheme.onSurfaceVariant;
+    } else if (isExpiredPending) {
+      expiryLabel = 'Plazo cumplido (${_formatShortDate(expiry)}) · Pendiente de purga';
+      expiryColor = cucuBeak;
+    } else {
+      expiryLabel = 'Expira aprox. ${_formatShortDate(expiry)} · ${policy.name}';
+      expiryColor = cucuBlue;
+    }
+
+    return Padding(
+      key: Key('retired_plan_tile_${plan.id}'),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+              color: scheme.onSurfaceVariant.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Icon(
+              plan.enableEncryption ? Icons.enhanced_encryption_rounded : Icons.history_rounded,
+              size: 20,
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      plan.name,
+                      style: t.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: scheme.onSurfaceVariant.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        'Histórico',
+                        style: t.labelSmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                          fontWeight: FontWeight.w700,
+                          fontSize: 10.5,
+                        ),
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: expiryColor.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        expiryLabel,
+                        style: t.labelSmall?.copyWith(
+                          color: expiryColor,
+                          fontWeight: FontWeight.w600,
+                          fontSize: 10.5,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Equipo: $deviceLabel'
+                  '${plan.retiredAt != null ? ' · Retirado el ${_formatShortDate(plan.retiredAt!)}' : ''}'
+                  ' · $snapCount ${snapCount == 1 ? 'snapshot' : 'snapshots'}'
+                  ' · $inactiveVers inactivas · ${formatBytes(stored)} en Drive',
+                  style: t.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              FilledButton.tonalIcon(
+                key: Key('retired_plan_restore_${plan.id}'),
+                onPressed: busy ? null : () => _openRestoreDialog(plan),
+                icon: const Icon(Icons.restore_rounded, size: 17),
+                label: Text(tr('backup.btn_restore')),
+              ),
+              PopupMenuButton<String>(
+                key: Key('retired_plan_menu_${plan.id}'),
+                tooltip: tr('backup.menu_more'),
+                enabled: !busy,
+                icon: const Icon(Icons.more_vert_rounded),
+                onSelected: (value) {
+                  switch (value) {
+                    case 'restore':
+                      _openRestoreDialog(plan);
+                    case 'diff':
+                      _openSnapshotDiffForPlan(plan);
+                    case 'maintenance':
+                      _openMaintenanceForPlan(plan);
+                    case 'retention':
+                      _applyRetentionForPlan(plan);
+                    case 'reactivate':
+                      _reactivatePlan(plan);
+                    case 'delete':
+                      _confirmDeletePlan(plan);
+                  }
+                },
+                itemBuilder: (ctx) => [
+                  PopupMenuItem<String>(
+                    value: 'restore',
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.restore_rounded, size: 19),
+                      title: Text(tr('backup.btn_restore')),
+                    ),
+                  ),
+                  PopupMenuItem<String>(
+                    value: 'diff',
+                    enabled: snapCount >= 2,
+                    child: const ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(Icons.compare_arrows_rounded, size: 19),
+                      title: Text('Comparar snapshots (Diff)'),
+                    ),
+                  ),
+                  PopupMenuItem<String>(
+                    value: 'maintenance',
+                    enabled: snapCount > 0,
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.manage_search_rounded, size: 19),
+                      title: Text(tr('backup.btn_maintenance')),
+                    ),
+                  ),
+                  PopupMenuItem<String>(
+                    value: 'retention',
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.auto_delete_outlined, size: 19),
+                      title: Text(tr('backup.menu_apply_retention')),
+                    ),
+                  ),
+                  const PopupMenuItem<String>(
+                    value: 'reactivate',
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(Icons.unarchive_outlined, size: 19),
+                      title: Text('Reactivar plan'),
+                    ),
+                  ),
+                  PopupMenuItem<String>(
+                    value: 'delete',
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(Icons.delete_outline_rounded, size: 19, color: scheme.error),
+                      title: Text(
+                        'Eliminar definitivamente',
+                        style: TextStyle(color: scheme.error),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 
@@ -1474,12 +2117,18 @@ class _BackupsScreenState extends State<BackupsScreen> {
     }
 
     final deviceCount = bm.plansGroupedByDevice.length;
+    final activeCount = bm.activePlans.length;
+    final retiredCount = bm.retiredPlans.length;
+    final plansSub =
+        '$activeCount ${activeCount == 1 ? tr('backup.plan_singular') : tr('backup.plan_plural')}'
+        '${deviceCount > 1 ? ' · $deviceCount ${tr('backup.device_plural')}' : ''}'
+        '${retiredCount > 0 ? ' · $retiredCount histórico' : ''}';
     final c1 = card(
       Icons.folder_copy_outlined,
       cucuBlue,
       formatBytes(logicalBytes),
       tr('backup.stat_protected'),
-      '${bm.plans.length} ${bm.plans.length == 1 ? tr('backup.plan_singular') : tr('backup.plan_plural')}${deviceCount > 1 ? ' · $deviceCount ${tr('backup.device_plural')}' : ''}',
+      plansSub,
     );
     final c2 = card(
       Icons.cloud_done_outlined,
@@ -2092,6 +2741,8 @@ class _BackupsScreenState extends State<BackupsScreen> {
             _runBackupForPlan(plan, forceFullScan: true);
           case 'verify':
             _verifyPlanIntegrity(plan);
+          case 'diff':
+            _openSnapshotDiffForPlan(plan);
           case 'retention':
             _applyRetentionForPlan(plan);
           case 'maintenance':
@@ -2195,6 +2846,16 @@ class _BackupsScreenState extends State<BackupsScreen> {
             contentPadding: EdgeInsets.zero,
             leading: Icon(Icons.verified_outlined, size: 19),
             title: Text('Verificar integridad'),
+          ),
+        ),
+        PopupMenuItem<String>(
+          value: 'diff',
+          enabled: snapCount >= 2,
+          child: const ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(Icons.compare_arrows_rounded, size: 19),
+            title: Text('Comparar snapshots (Diff)'),
           ),
         ),
         PopupMenuItem<String>(
@@ -3565,6 +4226,31 @@ class _BackupPlanEditorScreenState extends State<_BackupPlanEditorScreen> {
     }
   }
 
+  Future<void> _pickFiles() async {
+    final picked = await FilePicker.pickFiles(
+      dialogTitle: 'Elige uno o varios archivos para incluir en el backup',
+      type: FileType.any,
+    );
+    if (picked.isEmpty) return;
+    setState(() {
+      for (final f in picked) {
+        final path = f.path?.trim();
+        if (path != null && path.isNotEmpty && !_sourcePaths.contains(path)) {
+          _sourcePaths.add(path);
+        }
+      }
+    });
+  }
+
+  IconData _localSourceIcon(String path) {
+    final type = FileSystemEntity.typeSync(path, followLinks: false);
+    return switch (type) {
+      FileSystemEntityType.file => Icons.insert_drive_file_outlined,
+      FileSystemEntityType.link => Icons.link_rounded,
+      _ => Icons.folder_outlined,
+    };
+  }
+
   Future<void> _pickLocalScript(TextEditingController targetCtrl, String dialogTitle) async {
     final res = await FilePicker.pickFiles(
       dialogTitle: dialogTitle,
@@ -3644,7 +4330,7 @@ class _BackupPlanEditorScreenState extends State<_BackupPlanEditorScreen> {
       setState(() {
         _error = _isSftp
             ? 'Añade al menos una ruta remota SFTP (carpeta o archivo) para respaldar (p. ej. /var/www).'
-            : 'Añade al menos una carpeta local para respaldar.';
+            : 'Añade al menos una carpeta o archivo local para respaldar.';
       });
       return;
     }
@@ -4268,7 +4954,7 @@ class _BackupPlanEditorScreenState extends State<_BackupPlanEditorScreen> {
                 ],
               ] else ...[
                 Text(
-                  'Carpetas locales a respaldar',
+                  'Carpetas o archivos locales a respaldar',
                   style: t.labelLarge?.copyWith(fontWeight: FontWeight.w700),
                 ),
                 const SizedBox(height: 6),
@@ -4279,7 +4965,7 @@ class _BackupPlanEditorScreenState extends State<_BackupPlanEditorScreen> {
                     children: [
                       for (final path in _sourcePaths)
                         InputChip(
-                          avatar: const Icon(Icons.folder_outlined, size: 16),
+                          avatar: Icon(_localSourceIcon(path), size: 16),
                           label: Text(path, overflow: TextOverflow.ellipsis),
                           onDeleted: () => setState(() => _sourcePaths.remove(path)),
                         ),
@@ -4292,8 +4978,8 @@ class _BackupPlanEditorScreenState extends State<_BackupPlanEditorScreen> {
                       child: TextField(
                         controller: _manualPathCtrl,
                         decoration: InputDecoration(
-                          labelText: 'Ruta de carpeta',
-                          hintText: '/home/usuario/Documentos',
+                          labelText: 'Ruta de carpeta o archivo',
+                          hintText: '/home/usuario/Documentos o /home/usuario/archivo.pdf',
                           isDense: true,
                           border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
                         ),
@@ -4305,11 +4991,24 @@ class _BackupPlanEditorScreenState extends State<_BackupPlanEditorScreen> {
                       onPressed: _addManualPath,
                       child: const Text('Añadir'),
                     ),
-                    const SizedBox(width: 6),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
                     FilledButton.tonalIcon(
+                      key: const Key('btn_pick_backup_folder'),
                       onPressed: _pickFolder,
                       icon: const Icon(Icons.folder_open_rounded, size: 17),
-                      label: const Text('Explorar'),
+                      label: const Text('Añadir carpeta'),
+                    ),
+                    FilledButton.tonalIcon(
+                      key: const Key('btn_pick_backup_files'),
+                      onPressed: _pickFiles,
+                      icon: const Icon(Icons.note_add_outlined, size: 17),
+                      label: const Text('Añadir archivos'),
                     ),
                   ],
                 ),

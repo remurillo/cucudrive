@@ -219,12 +219,17 @@ class BackupJournalManager {
           continue;
         }
 
-        // Comprobar que todas las raíces siguen montadas en disco
+        // Comprobar que todas las raíces (carpetas o archivos individuales) siguen disponibles en disco
         var allRootsExist = true;
+        var hasFileRoots = false;
         for (final m in expectedMappings) {
-          if (!Directory(m.sourceRoot).existsSync()) {
+          final t = FileSystemEntity.typeSync(m.sourceRoot, followLinks: false);
+          if (t == FileSystemEntityType.notFound) {
             allRootsExist = false;
             break;
+          }
+          if (t != FileSystemEntityType.directory) {
+            hasFileRoots = true;
           }
         }
         if (!allRootsExist) continue;
@@ -234,7 +239,7 @@ class BackupJournalManager {
           final entry = SnapshotFileEntry.fromJson(rawEntry as Map<String, dynamic>);
           knownFolders[entry.relativePath] = entry;
         }
-        if (knownFolders.isEmpty) continue;
+        if (knownFolders.isEmpty && !hasFileRoots) continue;
 
         final j = _PlanJournal(
           planId: plan.id,
@@ -274,6 +279,14 @@ class BackupJournalManager {
             continue;
           }
           j.watchSingleDirectory(absDir);
+        }
+        // También vigilar la carpeta padre de cada archivo/enlace individual raíz
+        for (final m in expectedMappings) {
+          if (j.status == BackupJournalStatus.invalidated) break;
+          final t = FileSystemEntity.typeSync(m.sourceRoot, followLinks: false);
+          if (t != FileSystemEntityType.directory && t != FileSystemEntityType.notFound) {
+            j.watchSingleDirectory(p.dirname(m.sourceRoot));
+          }
         }
 
         if (j.status == BackupJournalStatus.arming) {
@@ -399,13 +412,14 @@ class BackupJournalManager {
         );
       }
     }
-    // Comprobar que todas las raíces siguen existiendo antes de confiar en el diario
+    // Comprobar que todas las raíces (carpetas o ficheros individuales) siguen existiendo antes de confiar en el diario
     for (final m in j.rootMappings) {
-      if (!Directory(m.sourceRoot).existsSync()) {
-        invalidatePlan(plan.id, reason: 'Carpeta origen no disponible: ${m.sourceRoot}');
+      if (FileSystemEntity.typeSync(m.sourceRoot, followLinks: false) ==
+          FileSystemEntityType.notFound) {
+        invalidatePlan(plan.id, reason: 'Ruta origen no disponible: ${m.sourceRoot}');
         return (
           canUse: false,
-          fallbackReason: 'Carpeta origen no disponible: ${m.sourceRoot}',
+          fallbackReason: 'Ruta origen no disponible: ${m.sourceRoot}',
         );
       }
     }

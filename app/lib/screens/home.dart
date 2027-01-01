@@ -19,7 +19,10 @@ import '../widgets.dart';
 import '../window_bar.dart';
 import 'backup_events_view.dart';
 import 'backups_screen.dart';
+import 'drive_revisions_dialog.dart';
+import 'drive_share_dialog.dart';
 import 'drive_trash_ui.dart';
+import 'storage_analyzer_dialog.dart';
 import 'help_dialog.dart';
 import 'oauth_screen.dart';
 import 'photo_viewer.dart';
@@ -225,6 +228,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           backendProvider: () => s.activeDriveBackend,
           onLog: s.logExternal,
           onBackgroundCleanupCompleted: () => unawaited(s.refreshDriveQuota()),
+          onScheduledBackupFailed: (plan, err) =>
+              unawaited(s.notifyBackupFailure(plan.name, '$err')),
         );
       }
       if (widget.virtualDrive == null) {
@@ -251,6 +256,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         if (mounted) setState(() {});
         _explorerRevision.value++;
       });
+      setOnDesktopActionRequested(_handleExternalDesktopAction);
+      if (!Platform.environment.containsKey('FLUTTER_TEST')) {
+        WidgetsBinding.instance.addPostFrameCallback((_) async {
+          final pending = await consumePendingDesktopAction();
+          if (pending != null && mounted) {
+            _handleExternalDesktopAction(pending.action, pending.payload);
+          }
+        });
+      }
     }
     _searchCtrl.addListener(() {
       if (mounted) setState(() {});
@@ -347,6 +361,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     s.removeShutdownHook(_onAppShutdown);
     if (Platform.isLinux) {
       setOnWindowRestored(null);
+      setOnDesktopActionRequested(null);
     }
     WidgetsBinding.instance.removeObserver(this);
     _noticeSub?.cancel();
@@ -1297,15 +1312,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         bLabel = tr('common.ready');
       }
 
+      final activePlanCount = bm.activePlans.length;
+      final retiredPlanCount = bm.retiredPlans.length;
       final bSubtitle = bm.isRunning
           ? (bm.isRunPaused
               ? 'Operación en pausa · pulsa Reanudar para continuar'
               : (bm.progress?.phase ?? '${tr('top.backup_running')}…'))
-          : bm.plans.isEmpty
-              ? tr('top.subtitle_backups_empty')
+          : activePlanCount == 0
+              ? (retiredPlanCount > 0
+                  ? '$retiredPlanCount ${retiredPlanCount == 1 ? 'plan en histórico' : 'planes en histórico'} (solo lectura)'
+                  : tr('top.subtitle_backups_empty'))
               : tr('top.subtitle_backups_summary', {
-                  'plans': bm.plans.length,
-                  'planWord': bm.plans.length == 1
+                  'plans': activePlanCount,
+                  'planWord': activePlanCount == 1
                       ? tr('backup.plan_singular')
                       : tr('backup.plan_plural'),
                   'devices': deviceCount,
@@ -2078,6 +2097,25 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                 ),
                               ),
                             if (mode != ConnectionMode.unconfigured) ...[
+                              TextButton.icon(
+                                key: const Key('btn_open_explorer_revisions'),
+                                onPressed: () =>
+                                    _showIntegratedExplorerModal(initialFilter: _FileFilter.all),
+                                icon: const Icon(Icons.history_rounded, size: 15),
+                                label: const Text('Explorar archivos y versiones'),
+                                style: TextButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                ),
+                              ),
+                              TextButton.icon(
+                                key: const Key('btn_storage_analyzer'),
+                                onPressed: () => showStorageAnalyzerDialog(context, state: s),
+                                icon: const Icon(Icons.pie_chart_outline_rounded, size: 15),
+                                label: const Text('Analizar espacio y duplicados'),
+                                style: TextButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                ),
+                              ),
                               if (s.syncEnabled)
                                 TextButton.icon(
                                   onPressed: s.isSyncing ? null : () => s.setSyncEnabled(false),
@@ -3317,6 +3355,167 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _openDriveRevisions(BuildContext dialogContext, SyncEntry entry) async {
+    final restored = await showDriveRevisionsDialog(
+      dialogContext,
+      state: s,
+      entry: entry,
+    );
+    if (restored != null && mounted) {
+      setState(() {
+        _selectedPath = restored.relativePath;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Versión anterior de «${restored.name}» restaurada correctamente.'),
+        ),
+      );
+    }
+  }
+
+  String _normalizeExternalRelPath(String rawPath) {
+    var relPath = rawPath.trim();
+    if (relPath.isEmpty) return '';
+    final syncRoot = p.normalize(s.localSyncPath);
+    final normRaw = p.normalize(relPath);
+    if (p.isAbsolute(normRaw)) {
+      if (normRaw == syncRoot) return '';
+      final prefix = '$syncRoot${Platform.pathSeparator}';
+      if (normRaw.startsWith(prefix)) {
+        relPath = normRaw.substring(prefix.length);
+      }
+    }
+    return relPath.replaceAll(r'\', '/').replaceAll(RegExp(r'^/+|/+$'), '');
+  }
+
+  Future<void> _openEntryInDriveWeb(SyncEntry? entry) async {
+    final uri = s.driveWebUriForEntry(entry);
+    if (uri == null) {
+      const msg = 'Este elemento aún no tiene un ID sincronizado en Google Drive.';
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(msg)));
+      }
+      unawaited(sendDesktopNotification('CucuDrive', msg));
+      return;
+    }
+    await launchUrl(uri, mode: LaunchMode.externalApplication);
+  }
+
+  Future<void> _copyShareLinkForEntry(SyncEntry entry) async {
+    try {
+      final res = await s.createOrGetShareLinkForEntry(entry);
+      await copyTextToDesktopClipboard(res.url);
+      final msg = res.publicShared
+          ? 'Enlace compartido de «${entry.name}» copiado al portapapeles.'
+          : 'Enlace de Drive de «${entry.name}» copiado (tu cuenta restringe el acceso público).';
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+      }
+      unawaited(sendDesktopNotification('Enlace copiado', msg));
+    } catch (e) {
+      final err = 'No se pudo obtener el enlace de «${entry.name}»: $e';
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+      }
+      unawaited(sendDesktopNotification('Error compartiendo enlace', err));
+    }
+  }
+
+  Future<void> _confirmExcludeFolderFromDesktop(String relPath) async {
+    if (!mounted || relPath.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Excluir carpeta de la sincronización'),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: Text(
+            '¿Quieres excluir la carpeta «$relPath» de la sincronización de CucuDrive?\n\n'
+            'Tus archivos locales y los de Google Drive se conservarán sin borrarse, pero dejarán de sincronizarse.',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton.icon(
+            key: const Key('confirm_exclude_folder_btn'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            icon: const Icon(Icons.folder_off_outlined, size: 17),
+            label: const Text('Excluir carpeta'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await s.addOmittedFolder(relPath);
+    if (!mounted) return;
+    final msg = 'Carpeta «$relPath» excluida de la sincronización.';
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    unawaited(sendDesktopNotification('Carpeta excluida', msg));
+  }
+
+  void _handleExternalDesktopAction(String action, String payload) {
+    if (!mounted) return;
+    final relPath = _normalizeExternalRelPath(payload);
+
+    switch (action) {
+      case 'sync-now':
+        unawaited(s.synchronizeNow(reason: 'Menú contextual de Nautilus'));
+        unawaited(sendDesktopNotification('CucuDrive', 'Sincronización inmediata iniciada.'));
+        return;
+
+      case 'open-web':
+        if (relPath.isEmpty) {
+          unawaited(_openEntryInDriveWeb(null));
+          return;
+        }
+        final entry = s.entryByPath(relPath);
+        if (entry != null && (entry.driveFileId?.isNotEmpty ?? false)) {
+          unawaited(_openEntryInDriveWeb(entry));
+        } else {
+          final msg = entry == null
+              ? 'No se encontró «$relPath» en el índice sincronizado.'
+              : '«${entry.name}» aún no tiene un ID en Google Drive.';
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+          unawaited(sendDesktopNotification('CucuDrive', msg));
+        }
+        return;
+
+      case 'copy-link':
+        final entry = s.entryByPath(relPath);
+        if (entry != null && (entry.driveFileId?.isNotEmpty ?? false)) {
+          unawaited(_copyShareLinkForEntry(entry));
+        } else {
+          final msg = entry == null
+              ? 'No se encontró «$relPath» en el índice sincronizado.'
+              : '«${entry.name}» aún no tiene un ID en Google Drive.';
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+          unawaited(sendDesktopNotification('CucuDrive', msg));
+        }
+        return;
+
+      case 'exclude-folder':
+        if (relPath.isNotEmpty) {
+          unawaited(_confirmExcludeFolderFromDesktop(relPath));
+        }
+        return;
+
+      case 'versions':
+        final entry = s.entryByPath(relPath);
+        if (entry != null && !entry.isFolder && (entry.driveFileId?.isNotEmpty ?? false)) {
+          _openDriveRevisions(context, entry);
+        } else {
+          final msg = entry == null
+              ? 'No se encontró «$relPath» en el índice sincronizado. Sincroniza primero o revisa si está excluido.'
+              : '«${entry.name}» todavía no tiene un ID sincronizado en Google Drive.';
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+        }
+        return;
+    }
+  }
+
   File? _findLocalFileForAvatar(SyncEntry entry) {
     if (entry.isFolder) return null;
     if (_isAndroid && s.uploadOnlyMode) {
@@ -3448,6 +3647,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   ),
                   if (count == 1) ...[
                     const SizedBox(width: 8),
+                    if (!selectedEntries.first.isFolder &&
+                        (selectedEntries.first.driveFileId?.isNotEmpty ?? false)) ...[
+                      actionChip(
+                        icon: Icons.history_rounded,
+                        label: 'Versiones',
+                        onTap: () {
+                          final entry = selectedEntries.first;
+                          _clearMultiSelection();
+                          _openDriveRevisions(context, entry);
+                        },
+                      ),
+                      const SizedBox(width: 8),
+                    ],
                     actionChip(
                       icon: Icons.info_outline_rounded,
                       label: 'Detalles',
@@ -3569,6 +3781,41 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   _showMoveEntriesDialog(context, [entry]);
                 },
               ),
+              if (entry.driveFileId?.isNotEmpty ?? false) ...[
+                ListTile(
+                  leading: const Icon(Icons.open_in_browser_rounded),
+                  title: const Text('Abrir en Google Drive Web'),
+                  onTap: () {
+                    Navigator.pop(sheetCtx);
+                    _openEntryInDriveWeb(entry);
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.share_outlined),
+                  title: const Text('Compartir y gestionar enlaces'),
+                  onTap: () {
+                    Navigator.pop(sheetCtx);
+                    showDriveShareDialog(context, state: s, entry: entry);
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.link_rounded),
+                  title: const Text('Copiar enlace compartido'),
+                  onTap: () {
+                    Navigator.pop(sheetCtx);
+                    _copyShareLinkForEntry(entry);
+                  },
+                ),
+              ],
+              if (!entry.isFolder && (entry.driveFileId?.isNotEmpty ?? false))
+                ListTile(
+                  leading: const Icon(Icons.history_rounded),
+                  title: const Text('Historial de versiones (Drive)'),
+                  onTap: () {
+                    Navigator.pop(sheetCtx);
+                    _openDriveRevisions(context, entry);
+                  },
+                ),
               ListTile(
                 leading: const Icon(Icons.info_outline_rounded),
                 title: const Text('Ver detalles'),
@@ -3874,6 +4121,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           borderRadius: BorderRadius.circular(15),
           child: InkWell(
             borderRadius: BorderRadius.circular(15),
+            onSecondaryTapUp: !_isAndroid
+                ? (_) => _showEntryContextMenuSheet(context, entry)
+                : null,
             onLongPress: () {
               HapticFeedback.mediumImpact();
               _toggleMultiSelect(entry.relativePath);
@@ -4006,7 +4256,25 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       ],
                     ),
                   ),
-                  if (_isAndroid && !_isMultiSelecting) ...[
+                  if (!_isMultiSelecting &&
+                      !_isAndroid &&
+                      !entry.isFolder &&
+                      (entry.driveFileId?.isNotEmpty ?? false)) ...[
+                    const SizedBox(width: 4),
+                    IconButton(
+                      key: Key('row_revisions_${entry.relativePath}'),
+                      tooltip: 'Historial de versiones (Google Drive)',
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(minWidth: 32, minHeight: 36),
+                      icon: Icon(
+                        Icons.history_rounded,
+                        size: 19,
+                        color: scheme.primary,
+                      ),
+                      onPressed: () => _openDriveRevisions(context, entry),
+                    ),
+                  ],
+                  if (!_isMultiSelecting) ...[
                     const SizedBox(width: 2),
                     IconButton(
                       tooltip: 'Más opciones',
@@ -4227,6 +4495,50 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           icon: const Icon(Icons.open_in_new_rounded, size: 17),
           label: const Text('Abrir'),
         ),
+        if (!entry.isFolder && (entry.driveFileId?.isNotEmpty ?? false)) ...[
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            key: const Key('btn_drive_revisions'),
+            onPressed: () {
+              final hostCtx = this.context;
+              if (Navigator.canPop(context)) {
+                Navigator.pop(context);
+              }
+              _openDriveRevisions(hostCtx, entry);
+            },
+            icon: const Icon(Icons.history_rounded, size: 17),
+            label: const Text('Historial de versiones'),
+          ),
+        ],
+        if (entry.driveFileId?.isNotEmpty ?? false) ...[
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            key: const Key('btn_drive_share'),
+            onPressed: () {
+              final hostCtx = this.context;
+              if (Navigator.canPop(context)) {
+                Navigator.pop(context);
+              }
+              showDriveShareDialog(hostCtx, state: s, entry: entry);
+            },
+            icon: const Icon(Icons.share_outlined, size: 17),
+            label: const Text('Compartir y gestionar enlaces'),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            key: const Key('btn_drive_open_web'),
+            onPressed: () => _openEntryInDriveWeb(entry),
+            icon: const Icon(Icons.open_in_browser_rounded, size: 17),
+            label: const Text('Abrir en Google Drive Web'),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            key: const Key('btn_drive_copy_link'),
+            onPressed: () => _copyShareLinkForEntry(entry),
+            icon: const Icon(Icons.link_rounded, size: 17),
+            label: const Text('Copiar enlace compartido'),
+          ),
+        ],
         if (entry.driveFileId != null) ...[
           const SizedBox(height: 8),
           OutlinedButton.icon(

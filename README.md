@@ -67,7 +67,7 @@ Este repositorio incluye las dos aplicaciones oficiales del proyecto:
 
 | Carpeta | Aplicación | Plataformas | Versión |
 | :--- | :--- | :--- | :--- |
-| [`app/`](app/) | **CucuDrive** — Sincronización inteligente, bóveda cifrada, cámara y backups | Linux (`.deb` / `.rpm`) y Android (`.apk` / `.aab`) | `1.6.9` |
+| [`app/`](app/) | **CucuDrive** — Sincronización inteligente, bóveda cifrada, cámara y backups | Linux (`.deb` / `.rpm`) y Android (`.apk` / `.aab`) | `1.7.0` |
 | [`tv/`](tv/) | **CucuDrive TV** — Visor de fotos, vídeos y presentaciones en salón con PIN | Android TV (`.apk`) y Linux | `1.1.5` |
 
 ### Características principales
@@ -127,7 +127,7 @@ This repository contains both official apps:
 
 | Directory | Application | Platforms | Version |
 | :--- | :--- | :--- | :--- |
-| [`app/`](app/) | **CucuDrive** — Smart sync, encrypted vault, camera & backups | Linux (`.deb` / `.rpm`) & Android (`.apk` / `.aab`) | `1.6.9` |
+| [`app/`](app/) | **CucuDrive** — Smart sync, encrypted vault, camera & backups | Linux (`.deb` / `.rpm`) & Android (`.apk` / `.aab`) | `1.7.0` |
 | [`tv/`](tv/) | **CucuDrive TV** — Living-room photo/video gallery & slideshows with PIN lock | Android TV (`.apk`) & Linux | `1.1.5` |
 
 ### Key Features

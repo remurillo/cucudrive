@@ -409,7 +409,7 @@ class _BackupMaintenanceViewState extends State<BackupMaintenanceView> {
                     DropdownMenuItem(
                       value: p.id,
                       child: Text(
-                        '${bm.deviceLabelForPlan(p)} · ${p.name} (${bm.catalogForPlan(p.id)?.snapshots.length ?? 0} copias)',
+                        '${bm.deviceLabelForPlan(p)} · ${p.name}${p.isRetired ? ' [Histórico]' : ''} (${bm.catalogForPlan(p.id)?.snapshots.length ?? 0} copias)',
                         overflow: TextOverflow.ellipsis,
                       ),
                     ),

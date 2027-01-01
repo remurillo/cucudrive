@@ -1078,6 +1078,96 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ],
                   ),
 
+                if (!_isAndroid)
+                  SectionCard(
+                    title: 'NOTIFICACIONES DEL ESCRITORIO (LINUX)',
+                    subtitle:
+                        'Avisos nativos (libnotify) únicamente para eventos importantes cuando la app está en segundo plano.',
+                    trailing: TextButton.icon(
+                      key: const Key('btn_test_desktop_notification'),
+                      onPressed: () async {
+                        await s.sendTestDesktopNotification();
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('Notificación de prueba enviada al escritorio.'),
+                            ),
+                          );
+                        }
+                      },
+                      icon: const Icon(Icons.notifications_active_outlined, size: 16),
+                      label: const Text('Probar'),
+                    ),
+                    children: [
+                      SwitchListTile(
+                        key: const Key('switch_notify_desktop_enabled'),
+                        secondary: Icon(Icons.notifications_outlined, color: scheme.primary),
+                        title: const Text('Activar notificaciones nativas del escritorio'),
+                        subtitle: const Text(
+                          'Muestra alertas del sistema cuando ocurre un evento relevante.',
+                        ),
+                        value: s.notifyDesktopEnabled,
+                        onChanged: (v) => s.setDesktopNotifications(enabled: v),
+                      ),
+                      const Divider(height: 1),
+                      SwitchListTile(
+                        key: const Key('switch_notify_mass_delete'),
+                        dense: true,
+                        secondary: const Icon(Icons.shield_outlined, size: 20),
+                        title: const Text('Escudo contra borrado masivo'),
+                        subtitle: const Text(
+                          'Avisar si se bloquea una eliminación masiva accidental en Drive.',
+                        ),
+                        value: s.notifyMassDeleteShield,
+                        onChanged: s.notifyDesktopEnabled
+                            ? (v) => s.setDesktopNotifications(massDeleteShield: v)
+                            : null,
+                      ),
+                      const Divider(height: 1),
+                      SwitchListTile(
+                        key: const Key('switch_notify_backup_failures'),
+                        dense: true,
+                        secondary: const Icon(Icons.backup_outlined, size: 20),
+                        title: const Text('Fallos en backups programados (locales o SFTP)'),
+                        subtitle: const Text(
+                          'Avisar si una copia automática no se pudo completar.',
+                        ),
+                        value: s.notifyBackupFailures,
+                        onChanged: s.notifyDesktopEnabled
+                            ? (v) => s.setDesktopNotifications(backupFailures: v)
+                            : null,
+                      ),
+                      const Divider(height: 1),
+                      SwitchListTile(
+                        key: const Key('switch_notify_conflicts'),
+                        dense: true,
+                        secondary: const Icon(Icons.call_split_rounded, size: 20),
+                        title: const Text('Conflictos de archivos'),
+                        subtitle: const Text(
+                          'Avisar cuando un archivo cambia a la vez en PC y nube.',
+                        ),
+                        value: s.notifyConflicts,
+                        onChanged: s.notifyDesktopEnabled
+                            ? (v) => s.setDesktopNotifications(conflicts: v)
+                            : null,
+                      ),
+                      const Divider(height: 1),
+                      SwitchListTile(
+                        key: const Key('switch_notify_quota_high'),
+                        dense: true,
+                        secondary: const Icon(Icons.storage_rounded, size: 20),
+                        title: const Text('Cuota de Google Drive por encima del 90 %'),
+                        subtitle: const Text(
+                          'Avisar como máximo una vez al día cuando quede poco espacio libre.',
+                        ),
+                        value: s.notifyQuotaHigh,
+                        onChanged: s.notifyDesktopEnabled
+                            ? (v) => s.setDesktopNotifications(quotaHigh: v)
+                            : null,
+                      ),
+                    ],
+                  ),
+
                 SectionCard(
                   title: _isAndroid
                       ? 'SUBIDAS AUTOMÁTICAS Y NUBE'
@@ -1400,6 +1490,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           value: s.useCustomFolderIcon,
                           onChanged: s.setUseCustomFolderIcon,
                         ),
+                      SwitchListTile(
+                        key: const Key('switch_exclude_gnome_indexer'),
+                        secondary: Icon(Icons.speed_rounded, color: scheme.primary),
+                        title: const Text(
+                          'Excluir carpeta sincronizada del indexador de GNOME (reduce uso de CPU)',
+                        ),
+                        subtitle: const Text(
+                          'Crea un archivo oculto .trackerignore en la carpeta sincronizada (nunca se sube a Drive) '
+                          'para evitar que localsearch-3 consuma CPU al sincronizar o eliminar archivos.',
+                        ),
+                        value: s.excludeFromGnomeIndexer,
+                        onChanged: (v) async {
+                          await s.setExcludeFromGnomeIndexer(v);
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  v
+                                      ? 'Carpeta excluida del indexador de GNOME (.trackerignore creado).'
+                                      : 'Exclusión del indexador de GNOME desactivada (.trackerignore eliminado).',
+                                ),
+                              ),
+                            );
+                          }
+                        },
+                      ),
                       if (s.folderBadgeMode != FolderBadgeMode.disabled &&
                           LinuxFolderBadges.hasNativeEmblemExtension)
                         ResponsiveActionTile(

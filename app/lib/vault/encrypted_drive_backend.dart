@@ -338,6 +338,62 @@ class EncryptedDriveBackend implements DriveBackend {
   }
 
   @override
+  Future<List<DriveFileRevision>> listFileRevisions(String driveFileId) =>
+      inner.listFileRevisions(driveFileId);
+
+  @override
+  Future<void> downloadFileRevision({
+    required String driveFileId,
+    required String revisionId,
+    required File targetFile,
+    int? expectedSize,
+    void Function(int transferredBytes, int totalBytes)? onProgress,
+  }) async {
+    await tempDir.create(recursive: true);
+    final encTmp = _nextTempFile('vault_rev');
+    final expectedEncSize = expectedSize != null
+        ? VaultCrypto.encryptedSizeFromPlainSize(expectedSize, chunkSize: chunkSize)
+        : null;
+    try {
+      await inner.downloadFileRevision(
+        driveFileId: driveFileId,
+        revisionId: revisionId,
+        targetFile: encTmp,
+        expectedSize: expectedEncSize,
+        onProgress: onProgress,
+      );
+      await VaultCrypto.decryptFile(
+        sourceFile: encTmp,
+        destFile: targetFile,
+        masterKey: masterKey,
+      );
+    } finally {
+      try {
+        if (await encTmp.exists()) await encTmp.delete();
+      } catch (_) {}
+    }
+  }
+
+  @override
+  Future<({String url, bool publicShared})> createOrGetShareLink(
+    String driveFileId, {
+    bool isFolder = false,
+    bool allowEdit = false,
+  }) =>
+      inner.createOrGetShareLink(driveFileId, isFolder: isFolder, allowEdit: allowEdit);
+
+  @override
+  Future<List<DrivePermissionItem>> listFilePermissions(String driveFileId) =>
+      inner.listFilePermissions(driveFileId);
+
+  @override
+  Future<void> deleteFilePermission({
+    required String driveFileId,
+    required String permissionId,
+  }) =>
+      inner.deleteFilePermission(driveFileId: driveFileId, permissionId: permissionId);
+
+  @override
   Future<void> trashRemoteItem(String driveFileId) => inner.trashRemoteItem(driveFileId);
 
   @override

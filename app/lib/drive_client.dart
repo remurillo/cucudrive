@@ -179,6 +179,35 @@ abstract class DriveBackend {
     void Function(int transferredBytes, int totalBytes)? onProgress,
   });
 
+  /// Lista las revisiones históricas conservadas por Google Drive para `driveFileId`
+  /// (ordenadas de más reciente a más antigua).
+  Future<List<DriveFileRevision>> listFileRevisions(String driveFileId);
+
+  /// Descarga una revisión histórica concreta de `driveFileId` en streaming a `targetFile`.
+  Future<void> downloadFileRevision({
+    required String driveFileId,
+    required String revisionId,
+    required File targetFile,
+    int? expectedSize,
+    void Function(int transferredBytes, int totalBytes)? onProgress,
+  });
+
+  /// Habilita permiso compartido (`anyone`) con rol lectura o edición si es posible y devuelve el enlace de Google Drive.
+  Future<({String url, bool publicShared})> createOrGetShareLink(
+    String driveFileId, {
+    bool isFolder = false,
+    bool allowEdit = false,
+  });
+
+  /// Lista los permisos y enlaces compartidos activos de `driveFileId` en Google Drive.
+  Future<List<DrivePermissionItem>> listFilePermissions(String driveFileId);
+
+  /// Revoca un permiso o enlace compartido concreto de `driveFileId` en Google Drive.
+  Future<void> deleteFilePermission({
+    required String driveFileId,
+    required String permissionId,
+  });
+
   /// Envía un archivo o carpeta remota a la papelera de Drive (`trashed = true`).
   Future<void> trashRemoteItem(String driveFileId);
 
@@ -2021,6 +2050,340 @@ class GoogleDriveApiClient implements DriveBackend {
   }
 
   @override
+  Future<List<DriveFileRevision>> listFileRevisions(String driveFileId) async {
+    final revisions = <DriveFileRevision>[];
+    String? pageToken;
+
+    do {
+      final query = <String, String>{
+        'fields':
+            'nextPageToken,revisions(id,modifiedTime,size,keepForever,md5Checksum,originalFilename,mimeType,lastModifyingUser(displayName,emailAddress))',
+        'pageSize': '100',
+        if (pageToken != null && pageToken.isNotEmpty) 'pageToken': pageToken,
+      };
+      final uri = Uri.https('www.googleapis.com', '/drive/v3/files/$driveFileId/revisions', query);
+      final body = await _withRetry(() async {
+        final resp = await _authedRequest(
+          (h) => _http.get(uri, headers: h),
+          timeout: const Duration(seconds: 30),
+        );
+        if (resp.statusCode == 404 || resp.statusCode == 410) {
+          throw DriveItemNotFoundException(driveFileId);
+        }
+        if (resp.statusCode == 403 || resp.statusCode == 400) {
+          throw Exception(
+            'Google Drive no permite consultar el historial de versiones de este archivo (HTTP ${resp.statusCode}).',
+          );
+        }
+        if (resp.statusCode != 200) {
+          throw _DriveHttpException(
+            resp.statusCode,
+            'Error consultando revisiones de $driveFileId (${resp.statusCode}): ${resp.body}',
+            retryAfter: _parseRetryAfter(resp.headers),
+          );
+        }
+        return jsonDecode(resp.body) as Map<String, dynamic>;
+      });
+
+      final items = (body['revisions'] as List<dynamic>? ?? const []);
+      for (final raw in items) {
+        if (raw is! Map<String, dynamic>) continue;
+        final id = raw['id'] as String?;
+        if (id == null || id.isEmpty) continue;
+        final modRaw = raw['modifiedTime'] as String?;
+        final modAt = DateTime.tryParse(modRaw ?? '') ?? DateTime.now().toUtc();
+        final sizeRaw = raw['size'];
+        final size = sizeRaw is int
+            ? sizeRaw
+            : (sizeRaw is String ? int.tryParse(sizeRaw) ?? 0 : 0);
+        final user = raw['lastModifyingUser'] is Map<String, dynamic>
+            ? raw['lastModifyingUser'] as Map<String, dynamic>
+            : null;
+        revisions.add(
+          DriveFileRevision(
+            id: id,
+            modifiedAt: modAt.toUtc(),
+            size: size,
+            md5Checksum: raw['md5Checksum'] as String?,
+            keepForever: raw['keepForever'] == true,
+            lastModifyingUserName: user?['displayName'] as String?,
+            lastModifyingUserEmail: user?['emailAddress'] as String?,
+            originalFilename: raw['originalFilename'] as String?,
+            mimeType: raw['mimeType'] as String?,
+          ),
+        );
+      }
+      pageToken = body['nextPageToken'] as String?;
+    } while (pageToken != null && pageToken.isNotEmpty);
+
+    revisions.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
+    return revisions;
+  }
+
+  @override
+  Future<void> downloadFileRevision({
+    required String driveFileId,
+    required String revisionId,
+    required File targetFile,
+    int? expectedSize,
+    void Function(int transferredBytes, int totalBytes)? onProgress,
+  }) async {
+    await _withRetry(() async {
+      final uri = Uri.https(
+        'www.googleapis.com',
+        '/drive/v3/files/$driveFileId/revisions/$revisionId',
+        {'alt': 'media'},
+      );
+      var headers = await _authHeaders();
+      var req = http.Request('GET', uri)..headers.addAll(headers);
+      var streamedResp = await _http.send(req).timeout(const Duration(seconds: 35));
+      if (streamedResp.statusCode == 401 && tokens.refreshToken.isNotEmpty) {
+        unawaited(streamedResp.stream.drain<void>().catchError((_) {}));
+        headers = await _authHeaders(forceRefresh: true);
+        req = http.Request('GET', uri)..headers.addAll(headers);
+        streamedResp = await _http.send(req).timeout(const Duration(seconds: 35));
+      }
+      if (streamedResp.statusCode == 404 || streamedResp.statusCode == 410) {
+        unawaited(streamedResp.stream.drain<void>().catchError((_) {}));
+        throw DriveItemNotFoundException('$driveFileId/$revisionId');
+      }
+      if (streamedResp.statusCode == 403 || streamedResp.statusCode == 400) {
+        unawaited(streamedResp.stream.drain<void>().catchError((_) {}));
+        throw Exception(
+          'No se puede descargar directamente esta revisión desde Google Drive (HTTP ${streamedResp.statusCode}).',
+        );
+      }
+      if (streamedResp.statusCode != 200) {
+        final errBody = await streamedResp.stream
+            .bytesToString()
+            .timeout(const Duration(seconds: 10), onTimeout: () => '');
+        throw _DriveHttpException(
+          streamedResp.statusCode,
+          'Error descargando revisión $revisionId de $driveFileId (${streamedResp.statusCode}): $errBody',
+          retryAfter: _parseRetryAfter(streamedResp.headers),
+        );
+      }
+
+      final totalBytes = streamedResp.contentLength ?? expectedSize ?? 0;
+      await targetFile.parent.create(recursive: true);
+      final tmp = File('${targetFile.path}.cucutmp');
+      final sink = tmp.openWrite();
+
+      var received = 0;
+      var lastReportMs = 0;
+      onProgress?.call(0, totalBytes);
+
+      try {
+        await for (final chunk in streamedResp.stream.timeout(
+          const Duration(seconds: 90),
+          onTimeout: (sinkCtrl) => sinkCtrl.addError(
+            TimeoutException('Timeout de inactividad descargando revisión $revisionId'),
+          ),
+        )) {
+          sink.add(chunk);
+          received += chunk.length;
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          if (nowMs - lastReportMs >= 180 || (totalBytes > 0 && received == totalBytes)) {
+            lastReportMs = nowMs;
+            onProgress?.call(received, totalBytes > 0 ? totalBytes : received);
+          }
+        }
+        await sink.flush();
+      } catch (_) {
+        try {
+          await sink.close();
+        } catch (_) {}
+        try {
+          if (await tmp.exists()) await tmp.delete();
+        } catch (_) {}
+        rethrow;
+      }
+      await sink.close();
+
+      final expected = streamedResp.contentLength ?? expectedSize;
+      if (expected != null && expected > 0 && received != expected) {
+        try {
+          if (await tmp.exists()) await tmp.delete();
+        } catch (_) {}
+        throw Exception(
+          'Error de integridad al descargar revisión $revisionId: se recibieron $received bytes de $expected esperados.',
+        );
+      }
+
+      await tmp.rename(targetFile.path);
+    });
+  }
+
+  @override
+  Future<({String url, bool publicShared})> createOrGetShareLink(
+    String driveFileId, {
+    bool isFolder = false,
+    bool allowEdit = false,
+  }) async {
+    var publicShared = false;
+    final desiredRole = allowEdit ? 'writer' : 'reader';
+    try {
+      final permUri = Uri.https('www.googleapis.com', '/drive/v3/files/$driveFileId/permissions');
+      await _withRetry(() async {
+        final resp = await _authedRequest(
+          (h) => _http.post(
+            permUri,
+            headers: {...h, 'Content-Type': 'application/json; charset=UTF-8'},
+            body: jsonEncode({'role': desiredRole, 'type': 'anyone'}),
+          ),
+          timeout: const Duration(seconds: 25),
+        );
+        if (resp.statusCode == 200 || resp.statusCode == 201) {
+          publicShared = true;
+          return;
+        }
+        if (resp.statusCode == 404 || resp.statusCode == 410) {
+          throw DriveItemNotFoundException(driveFileId);
+        }
+        // En dominios Workspace que bloquean "cualquiera con el enlace" (403/400),
+        // devolvemos igualmente el webViewLink sin marcar publicShared.
+        if (resp.statusCode == 403 || resp.statusCode == 400) {
+          return;
+        }
+        throw _DriveHttpException(
+          resp.statusCode,
+          'Error creando permiso compartido (${resp.statusCode}): ${resp.body}',
+          retryAfter: _parseRetryAfter(resp.headers),
+        );
+      });
+    } on DriveItemNotFoundException {
+      rethrow;
+    } catch (_) {
+      // Continuar e intentar recuperar webViewLink
+    }
+
+    String? webViewLink;
+    try {
+      final metaUri = Uri.https('www.googleapis.com', '/drive/v3/files/$driveFileId', {
+        'fields': 'webViewLink',
+      });
+      webViewLink = await _withRetry(() async {
+        final resp = await _authedRequest(
+          (h) => _http.get(metaUri, headers: h),
+          timeout: const Duration(seconds: 20),
+        );
+        if (resp.statusCode == 404 || resp.statusCode == 410) {
+          throw DriveItemNotFoundException(driveFileId);
+        }
+        if (resp.statusCode == 200) {
+          final data = jsonDecode(resp.body) as Map<String, dynamic>;
+          return data['webViewLink'] as String?;
+        }
+        if (resp.statusCode == 403 || resp.statusCode == 400) {
+          return null;
+        }
+        throw _DriveHttpException(
+          resp.statusCode,
+          'Error consultando enlace web (${resp.statusCode}): ${resp.body}',
+          retryAfter: _parseRetryAfter(resp.headers),
+        );
+      });
+    } on DriveItemNotFoundException {
+      rethrow;
+    } catch (_) {}
+
+    final fallback = isFolder
+        ? 'https://drive.google.com/drive/folders/$driveFileId?usp=sharing'
+        : 'https://drive.google.com/file/d/$driveFileId/view?usp=sharing';
+    final finalUrl =
+        (webViewLink != null && webViewLink.trim().isNotEmpty) ? webViewLink.trim() : fallback;
+    return (url: finalUrl, publicShared: publicShared);
+  }
+
+  @override
+  Future<List<DrivePermissionItem>> listFilePermissions(String driveFileId) async {
+    final uri = Uri.https('www.googleapis.com', '/drive/v3/files/$driveFileId/permissions', {
+      'fields': 'permissions(id,type,role,emailAddress,displayName,domain)',
+      'pageSize': '100',
+    });
+    final body = await _withRetry(() async {
+      final resp = await _authedRequest(
+        (h) => _http.get(uri, headers: h),
+        timeout: const Duration(seconds: 25),
+      );
+      if (resp.statusCode == 404 || resp.statusCode == 410) {
+        throw DriveItemNotFoundException(driveFileId);
+      }
+      if (resp.statusCode == 403 || resp.statusCode == 400) {
+        throw Exception(
+          'Google Drive no permite consultar los permisos de este elemento (HTTP ${resp.statusCode}).',
+        );
+      }
+      if (resp.statusCode != 200) {
+        throw _DriveHttpException(
+          resp.statusCode,
+          'Error listando permisos de $driveFileId (${resp.statusCode}): ${resp.body}',
+          retryAfter: _parseRetryAfter(resp.headers),
+        );
+      }
+      return jsonDecode(resp.body) as Map<String, dynamic>;
+    });
+
+    final out = <DrivePermissionItem>[];
+    for (final raw in (body['permissions'] as List<dynamic>? ?? const [])) {
+      if (raw is! Map<String, dynamic>) continue;
+      final id = raw['id'] as String?;
+      if (id == null || id.isEmpty) continue;
+      out.add(
+        DrivePermissionItem(
+          id: id,
+          type: raw['type'] as String? ?? 'user',
+          role: raw['role'] as String? ?? 'reader',
+          emailAddress: raw['emailAddress'] as String?,
+          displayName: raw['displayName'] as String?,
+          domain: raw['domain'] as String?,
+        ),
+      );
+    }
+    // Mostrar primero enlaces "anyone", luego usuarios/dominios y al final propietario
+    out.sort((a, b) {
+      int rank(DrivePermissionItem p) {
+        if (p.isAnyoneLink) return 0;
+        if (!p.isOwner) return 1;
+        return 2;
+      }
+      return rank(a).compareTo(rank(b));
+    });
+    return out;
+  }
+
+  @override
+  Future<void> deleteFilePermission({
+    required String driveFileId,
+    required String permissionId,
+  }) async {
+    final uri = Uri.https(
+      'www.googleapis.com',
+      '/drive/v3/files/$driveFileId/permissions/$permissionId',
+    );
+    await _withRetry(() async {
+      final resp = await _authedRequest(
+        (h) => _http.delete(uri, headers: h),
+        timeout: const Duration(seconds: 25),
+      );
+      if (resp.statusCode == 200 ||
+          resp.statusCode == 204 ||
+          resp.statusCode == 404 ||
+          resp.statusCode == 410) {
+        return;
+      }
+      if (resp.statusCode == 403 || resp.statusCode == 400) {
+        throw Exception('No se pudo revocar este permiso en Google Drive (HTTP ${resp.statusCode}).');
+      }
+      throw _DriveHttpException(
+        resp.statusCode,
+        'Error revocando permiso $permissionId (${resp.statusCode}): ${resp.body}',
+        retryAfter: _parseRetryAfter(resp.headers),
+      );
+    });
+  }
+
+  @override
   Future<void> trashRemoteItem(String driveFileId) async {
     await _withRetry(() async {
       final uri = Uri.https('www.googleapis.com', '/drive/v3/files/$driveFileId');
@@ -2122,6 +2485,12 @@ class SimulatedDriveBackend implements DriveBackend {
   final Directory cloudStorageDir;
   final Md5Cache _md5Cache = Md5Cache();
   int _changeCounter = 1;
+  int _revisionSeq = 0;
+  final Map<String, List<({DriveFileRevision rev, File blobFile})>> _revisionsById = {};
+  final Map<String, List<DrivePermissionItem>> _permissionsById = {};
+
+  Directory get _revisionsRootDir =>
+      Directory(p.join(cloudStorageDir.parent.path, 'nube_simulada_revisiones'));
 
   void bumpChangeCounter() => _changeCounter++;
 
@@ -2349,11 +2718,18 @@ class SimulatedDriveBackend implements DriveBackend {
     final stat = await remoteFile.stat();
     onProgress?.call(stat.size, stat.size);
     final hash = await _md5Cache.hashFile(remoteFile);
+    final fileId = '${_idPrefixFor(remoteRootFolderName, isFolder: false)}$relativePath';
     if (!_isInternalRoot(remoteRootFolderName)) {
       _changeCounter++;
+      await _recordSimulatedRevision(
+        driveFileId: fileId,
+        remoteFile: remoteFile,
+        size: stat.size,
+        md5Checksum: hash,
+      );
     }
     return RemoteDriveItem(
-      id: '${_idPrefixFor(remoteRootFolderName, isFolder: false)}$relativePath',
+      id: fileId,
       name: p.basename(relativePath),
       relativePath: relativePath,
       isFolder: false,
@@ -2361,6 +2737,31 @@ class SimulatedDriveBackend implements DriveBackend {
       modifiedAt: stat.modified,
       md5Checksum: hash,
     );
+  }
+
+  Future<void> _recordSimulatedRevision({
+    required String driveFileId,
+    required File remoteFile,
+    required int size,
+    required String md5Checksum,
+  }) async {
+    try {
+      await _revisionsRootDir.create(recursive: true);
+      final seq = ++_revisionSeq;
+      final revId = 'rev_$seq';
+      final blobFile = File(p.join(_revisionsRootDir.path, '${seq}_${p.basename(remoteFile.path)}'));
+      await remoteFile.copy(blobFile.path);
+      final rev = DriveFileRevision(
+        id: revId,
+        modifiedAt: DateTime.now().toUtc(),
+        size: size,
+        md5Checksum: md5Checksum,
+        lastModifyingUserName: 'Nube de Prueba CucuDrive',
+        lastModifyingUserEmail: 'modo-prueba@cucudrive.local',
+        originalFilename: p.basename(remoteFile.path),
+      );
+      _revisionsById.putIfAbsent(driveFileId, () => []).add((rev: rev, blobFile: blobFile));
+    } catch (_) {}
   }
 
   @override
@@ -2379,6 +2780,122 @@ class SimulatedDriveBackend implements DriveBackend {
     await remoteFile.copy(targetFile.path);
     final sz = (await targetFile.stat()).size;
     onProgress?.call(sz, sz);
+  }
+
+  @override
+  Future<List<DriveFileRevision>> listFileRevisions(String driveFileId) async {
+    final (baseDir, rel) = _resolveId(driveFileId);
+    final remoteFile = File(p.joinAll([baseDir.path, ...rel.split('/')]));
+    if (!await remoteFile.exists()) {
+      throw DriveItemNotFoundException(driveFileId);
+    }
+    final stored = _revisionsById[driveFileId];
+    if (stored != null && stored.isNotEmpty) {
+      return stored.reversed.map((e) => e.rev).toList();
+    }
+    final stat = await remoteFile.stat();
+    final hash = await _md5Cache.hashFile(remoteFile);
+    return [
+      DriveFileRevision(
+        id: 'rev_current',
+        modifiedAt: stat.modified.toUtc(),
+        size: stat.size,
+        md5Checksum: hash,
+        lastModifyingUserName: 'Nube de Prueba CucuDrive',
+        lastModifyingUserEmail: 'modo-prueba@cucudrive.local',
+        originalFilename: p.basename(remoteFile.path),
+      ),
+    ];
+  }
+
+  @override
+  Future<void> downloadFileRevision({
+    required String driveFileId,
+    required String revisionId,
+    required File targetFile,
+    int? expectedSize,
+    void Function(int transferredBytes, int totalBytes)? onProgress,
+  }) async {
+    if (revisionId == 'rev_current') {
+      await downloadFile(
+        driveFileId: driveFileId,
+        targetFile: targetFile,
+        expectedSize: expectedSize,
+        onProgress: onProgress,
+      );
+      return;
+    }
+    final stored = _revisionsById[driveFileId];
+    if (stored != null) {
+      for (final item in stored) {
+        if (item.rev.id == revisionId && await item.blobFile.exists()) {
+          await targetFile.parent.create(recursive: true);
+          await item.blobFile.copy(targetFile.path);
+          final sz = (await targetFile.stat()).size;
+          onProgress?.call(sz, sz);
+          return;
+        }
+      }
+    }
+    throw DriveItemNotFoundException('$driveFileId/$revisionId');
+  }
+
+  @override
+  Future<({String url, bool publicShared})> createOrGetShareLink(
+    String driveFileId, {
+    bool isFolder = false,
+    bool allowEdit = false,
+  }) async {
+    final (baseDir, rel) = _resolveId(driveFileId);
+    final targetPath = p.joinAll([baseDir.path, ...rel.split('/')]);
+    final type = await FileSystemEntity.type(targetPath);
+    if (type == FileSystemEntityType.notFound) {
+      throw DriveItemNotFoundException(driveFileId);
+    }
+    final isDir = isFolder || type == FileSystemEntityType.directory;
+    final list = _permissionsById.putIfAbsent(driveFileId, () => []);
+    list.removeWhere((p) => p.isAnyoneLink);
+    list.insert(
+      0,
+      DrivePermissionItem(
+        id: 'anyoneWithLink',
+        type: 'anyone',
+        role: allowEdit ? 'writer' : 'reader',
+      ),
+    );
+    final url = isDir
+        ? 'https://drive.google.com/drive/folders/$driveFileId?usp=sharing'
+        : 'https://drive.google.com/file/d/$driveFileId/view?usp=sharing';
+    return (url: url, publicShared: true);
+  }
+
+  @override
+  Future<List<DrivePermissionItem>> listFilePermissions(String driveFileId) async {
+    final (baseDir, rel) = _resolveId(driveFileId);
+    final targetPath = p.joinAll([baseDir.path, ...rel.split('/')]);
+    final type = await FileSystemEntity.type(targetPath);
+    if (type == FileSystemEntityType.notFound) {
+      throw DriveItemNotFoundException(driveFileId);
+    }
+    final extra = _permissionsById[driveFileId] ?? const <DrivePermissionItem>[];
+    return [
+      ...extra,
+      const DrivePermissionItem(
+        id: 'owner_sim',
+        type: 'user',
+        role: 'owner',
+        displayName: 'Nube de Prueba CucuDrive',
+        emailAddress: 'modo-prueba@cucudrive.local',
+      ),
+    ];
+  }
+
+  @override
+  Future<void> deleteFilePermission({
+    required String driveFileId,
+    required String permissionId,
+  }) async {
+    _permissionsById[driveFileId]?.removeWhere((p) => p.id == permissionId);
   }
 
   @override
@@ -2423,6 +2940,11 @@ class SimulatedDriveBackend implements DriveBackend {
     await Directory(p.dirname(newPath)).create(recursive: true);
     if (type == FileSystemEntityType.file) {
       await File(oldPath).rename(newPath);
+      final newId = '${_idPrefixFor(remoteRootFolderName, isFolder: false)}$cleanNew';
+      final prevRevs = _revisionsById.remove(driveFileId);
+      if (prevRevs != null) {
+        _revisionsById[newId] = prevRevs;
+      }
     } else if (type == FileSystemEntityType.directory) {
       await Directory(oldPath).rename(newPath);
     }

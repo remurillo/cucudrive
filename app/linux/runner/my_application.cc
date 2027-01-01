@@ -16,6 +16,7 @@ struct _MyApplication {
   GtkWindow* window;
   gboolean start_minimized;
   gboolean start_maximized;
+  gchar* pending_desktop_action;
 };
 
 static GtkCssProvider* titlebar_css = nullptr;
@@ -491,6 +492,14 @@ static void window_method_cb(FlMethodChannel* channel, FlMethodCall* call,
       g_timeout_add_seconds(8, clear_urgency, nullptr);
     }
     fl_method_call_respond_success(call, nullptr, nullptr);
+  } else if (strcmp(name, "consumePendingDesktopAction") == 0) {
+    MyApplication* app = MY_APPLICATION(g_application_get_default());
+    g_autoptr(FlValue) result = nullptr;
+    if (app != nullptr && app->pending_desktop_action != nullptr) {
+      result = fl_value_new_string(app->pending_desktop_action);
+      g_clear_pointer(&app->pending_desktop_action, g_free);
+    }
+    fl_method_call_respond_success(call, result, nullptr);
   } else {
     fl_method_call_respond_not_implemented(call, nullptr);
   }
@@ -584,14 +593,78 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
 
+static void on_desktop_action(GSimpleAction*,
+                              GVariant* parameter,
+                              gpointer user_data) {
+  if (parameter == nullptr) return;
+  const gchar* spec = g_variant_get_string(parameter, nullptr);
+  if (spec == nullptr || spec[0] == '\0') return;
+  MyApplication* self = MY_APPLICATION(user_data);
+  const gboolean needs_window = g_str_has_prefix(spec, "versions:") ||
+                                g_str_has_prefix(spec, "exclude-folder:");
+  if (needs_window) {
+    self->start_minimized = FALSE;
+  }
+  if (self->window != nullptr && window_channel != nullptr) {
+    if (needs_window) {
+      show_and_present_window();
+    }
+    g_autoptr(FlValue) arg = fl_value_new_string(spec);
+    fl_method_channel_invoke_method(window_channel, "onDesktopActionRequested",
+                                    arg, nullptr, nullptr, nullptr);
+  } else {
+    g_clear_pointer(&self->pending_desktop_action, g_free);
+    self->pending_desktop_action = g_strdup(spec);
+    if (self->window == nullptr) {
+      my_application_activate(G_APPLICATION(self));
+    } else if (needs_window) {
+      show_and_present_window();
+    }
+  }
+}
+
 static gboolean my_application_local_command_line(GApplication* application,
                                                   gchar*** arguments,
                                                   int* exit_status) {
   MyApplication* self = MY_APPLICATION(application);
   self->dart_entrypoint_arguments = g_strdupv(*arguments + 1);
+  g_autofree gchar* desktop_action = nullptr;
+
+  auto parse_flag_value = [](gchar**& a, const gchar* flag, const gchar* prefix) -> gchar* {
+    if (g_strcmp0(*a, flag) == 0 && *(a + 1) != nullptr) {
+      a++;
+      return g_strdup(*a);
+    }
+    if (g_str_has_prefix(*a, prefix)) {
+      return g_strdup(*a + strlen(prefix));
+    }
+    return nullptr;
+  };
+
   for (gchar** a = *arguments + 1; *a != nullptr; a++) {
-    if (g_strcmp0(*a, "--minimized") == 0) self->start_minimized = TRUE;
-    if (g_strcmp0(*a, "--maximized") == 0) self->start_maximized = TRUE;
+    if (g_strcmp0(*a, "--minimized") == 0) {
+      self->start_minimized = TRUE;
+    } else if (g_strcmp0(*a, "--maximized") == 0) {
+      self->start_maximized = TRUE;
+    } else if (g_strcmp0(*a, "--sync-now") == 0) {
+      g_free(desktop_action);
+      desktop_action = g_strdup("sync-now:");
+    } else {
+      g_autofree gchar* val = nullptr;
+      if ((val = parse_flag_value(a, "--versions", "--versions=")) != nullptr) {
+        g_free(desktop_action);
+        desktop_action = g_strdup_printf("versions:%s", val);
+      } else if ((val = parse_flag_value(a, "--open-web", "--open-web=")) != nullptr) {
+        g_free(desktop_action);
+        desktop_action = g_strdup_printf("open-web:%s", val);
+      } else if ((val = parse_flag_value(a, "--copy-link", "--copy-link=")) != nullptr) {
+        g_free(desktop_action);
+        desktop_action = g_strdup_printf("copy-link:%s", val);
+      } else if ((val = parse_flag_value(a, "--exclude-folder", "--exclude-folder=")) != nullptr) {
+        g_free(desktop_action);
+        desktop_action = g_strdup_printf("exclude-folder:%s", val);
+      }
+    }
   }
 
   g_autoptr(GError) error = nullptr;
@@ -601,7 +674,13 @@ static gboolean my_application_local_command_line(GApplication* application,
     return TRUE;
   }
 
-  g_application_activate(application);
+  if (desktop_action != nullptr && desktop_action[0] != '\0') {
+    g_action_group_activate_action(G_ACTION_GROUP(application),
+                                   "desktop-action",
+                                   g_variant_new_string(desktop_action));
+  } else {
+    g_application_activate(application);
+  }
   *exit_status = 0;
 
   return TRUE;
@@ -609,6 +688,13 @@ static gboolean my_application_local_command_line(GApplication* application,
 
 static void my_application_startup(GApplication* application) {
   G_APPLICATION_CLASS(my_application_parent_class)->startup(application);
+  GSimpleAction* desktop_action =
+      g_simple_action_new("desktop-action", G_VARIANT_TYPE_STRING);
+  g_signal_connect(desktop_action, "activate",
+                   G_CALLBACK(on_desktop_action), application);
+  g_action_map_add_action(G_ACTION_MAP(application),
+                          G_ACTION(desktop_action));
+  g_object_unref(desktop_action);
   // Mantener vivo el proceso de la aplicación en segundo plano aunque se oculte la ventana principal
   g_application_hold(application);
 }
@@ -620,6 +706,7 @@ static void my_application_shutdown(GApplication* application) {
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
+  g_clear_pointer(&self->pending_desktop_action, g_free);
   flutter_view = nullptr;
   main_window = nullptr;
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);

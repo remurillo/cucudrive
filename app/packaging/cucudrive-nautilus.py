@@ -13,6 +13,8 @@
 import fnmatch
 import json
 import os
+import shutil
+import subprocess
 import urllib.parse
 import weakref
 
@@ -37,8 +39,8 @@ def _state_file_path():
     return os.path.join(base, "cucudrive", "nautilus_badges.json")
 
 
-class CucuDriveBadgeProvider(GObject.GObject, Nautilus.InfoProvider):
-    """Añade emblemas de estado de CucuDrive a la carpeta raíz y sus archivos/subcarpetas en Nautilus."""
+class CucuDriveBadgeProvider(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvider):
+    """Añade emblemas de estado de CucuDrive y menú contextual de Historial de versiones en Nautilus."""
 
     def __init__(self):
         super().__init__()
@@ -228,3 +230,136 @@ class CucuDriveBadgeProvider(GObject.GObject, Nautilus.InfoProvider):
         except Exception:
             pass
         return Nautilus.OperationResult.COMPLETE
+
+    def _resolve_synced_target(self, file_info):
+        """Resuelve un elemento dentro de ~/CucuDrive.
+        Devuelve `(is_root, is_dir, rel_path)` si está sincronizado, o `None` en caso contrario.
+        """
+        if file_info is None or file_info.get_uri_scheme() != "file":
+            return None
+        state = self._load_state()
+        if not state:
+            return None
+        sync_path = state["syncPath"]
+        prefix = state["syncPrefix"]
+        if not sync_path or not prefix:
+            return None
+        parsed = urllib.parse.urlparse(file_info.get_uri())
+        local_path = urllib.parse.unquote(parsed.path).rstrip(os.sep)
+        if local_path == sync_path:
+            return (True, True, "")
+        if not local_path.startswith(prefix):
+            return None
+        rel = local_path[len(prefix):].replace(os.sep, "/").strip("/")
+        if not rel:
+            return None
+        parts = rel.split("/")
+        if any(self._is_ignored(part) for part in parts):
+            return None
+        rel_lower = rel.lower()
+        parts_lower = [part.lower() for part in parts]
+        if self._is_omitted(rel_lower, state["omitted"]):
+            return None
+        if self._is_excluded(rel_lower, parts_lower, state["excludes"]):
+            return None
+        return (False, bool(file_info.is_directory()), rel)
+
+    def _launch_cucudrive(self, cli_args):
+        try:
+            exe = shutil.which("cucu-drive")
+            if not exe and os.path.isfile("/opt/cucu-drive/cucu_drive"):
+                exe = "/opt/cucu-drive/cucu_drive"
+            if not exe:
+                return
+            subprocess.Popen(
+                [exe, *cli_args],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:
+            pass
+
+    def _on_action_activate(self, _menu_item, cli_args):
+        self._launch_cucudrive(cli_args)
+
+    def _build_submenu_for_target(self, is_root, is_dir, rel, suffix):
+        submenu = Nautilus.Menu()
+
+        open_web = Nautilus.MenuItem(
+            name=f"CucuDrive::OpenWeb_{suffix}",
+            label="Abrir en Google Drive Web",
+            tip="Abre este elemento directamente en Google Drive en tu navegador",
+        )
+        open_web.connect("activate", self._on_action_activate, [f"--open-web={rel}"])
+        submenu.append_item(open_web)
+
+        if not is_root:
+            copy_link = Nautilus.MenuItem(
+                name=f"CucuDrive::CopyLink_{suffix}",
+                label="Copiar enlace compartido",
+                tip="Habilita el enlace compartido de Google Drive y lo copia al portapapeles",
+            )
+            copy_link.connect("activate", self._on_action_activate, ["--copy-link", rel])
+            submenu.append_item(copy_link)
+
+        if not is_dir:
+            versions = Nautilus.MenuItem(
+                name=f"CucuDrive::Versions_{suffix}",
+                label="Historial de versiones…",
+                tip="Ver, descargar o restaurar versiones anteriores en Google Drive",
+            )
+            versions.connect("activate", self._on_action_activate, ["--versions", rel])
+            submenu.append_item(versions)
+        elif not is_root:
+            exclude = Nautilus.MenuItem(
+                name=f"CucuDrive::ExcludeFolder_{suffix}",
+                label="Excluir carpeta de la sincronización",
+                tip="Deja de sincronizar esta carpeta sin borrar sus archivos",
+            )
+            exclude.connect("activate", self._on_action_activate, ["--exclude-folder", rel])
+            submenu.append_item(exclude)
+
+        sync_now = Nautilus.MenuItem(
+            name=f"CucuDrive::SyncNow_{suffix}",
+            label="Sincronizar ahora",
+            tip="Fuerza una sincronización inmediata de CucuDrive",
+        )
+        sync_now.connect("activate", self._on_action_activate, ["--sync-now"])
+        submenu.append_item(sync_now)
+
+        top = Nautilus.MenuItem(
+            name=f"CucuDrive::Submenu_{suffix}",
+            label="CucuDrive",
+            tip="Acciones rápidas de Google Drive con CucuDrive",
+            icon="cucu-drive",
+        )
+        top.set_submenu(submenu)
+        return [top]
+
+    def get_file_items(self, *args):
+        """Compatible con Nautilus 4.0/4.1 `(self, files)` y Nautilus 3.0 `(self, window, files)`."""
+        try:
+            files = args[-1] if args else []
+            if not files or len(files) != 1:
+                return []
+            resolved = self._resolve_synced_target(files[0])
+            if not resolved:
+                return []
+            is_root, is_dir, rel = resolved
+            return self._build_submenu_for_target(is_root, is_dir, rel, "File")
+        except Exception:
+            return []
+
+    def get_background_items(self, *args):
+        """Menú contextual al hacer clic derecho sobre el fondo de una carpeta sincronizada."""
+        try:
+            current_folder = args[-1] if args else None
+            resolved = self._resolve_synced_target(current_folder)
+            if not resolved:
+                return []
+            is_root, is_dir, rel = resolved
+            return self._build_submenu_for_target(is_root, is_dir, rel, "Bg")
+        except Exception:
+            return []
