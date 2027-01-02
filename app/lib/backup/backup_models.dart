@@ -1650,6 +1650,27 @@ class BackupMissingFilesWarning implements Exception {
   final String policyName;
   final int? retainOnlyDays;
 
+  Map<String, dynamic> toJson() => {
+        'planId': planId,
+        'planName': planName,
+        'missingCount': missingCount,
+        'totalActiveCount': totalActiveCount,
+        'allSourcesEmpty': allSourcesEmpty,
+        'policyName': policyName,
+        'retainOnlyDays': retainOnlyDays,
+      };
+
+  factory BackupMissingFilesWarning.fromJson(Map<String, dynamic> json) =>
+      BackupMissingFilesWarning(
+        planId: json['planId'] as String? ?? '',
+        planName: json['planName'] as String? ?? '',
+        missingCount: json['missingCount'] as int? ?? 0,
+        totalActiveCount: json['totalActiveCount'] as int? ?? 0,
+        allSourcesEmpty: json['allSourcesEmpty'] as bool? ?? false,
+        policyName: json['policyName'] as String? ?? '',
+        retainOnlyDays: json['retainOnlyDays'] as int?,
+      );
+
   @override
   String toString() =>
       'Faltan $missingCount de $totalActiveCount archivos activos en «$planName». Se requiere confirmación del usuario.';

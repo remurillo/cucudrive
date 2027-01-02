@@ -275,8 +275,8 @@ class _BackupsScreenState extends State<BackupsScreen> {
             children: [
               Text(
                 warning.allSourcesEmpty
-                    ? 'No se encontró ningún archivo local en las carpetas de «${warning.planName}» (faltan los ${warning.totalActiveCount} archivos activos). Esto ocurre si acabas de formatear, aún no has restaurado o el disco está desconectado.'
-                    : 'Faltan ${warning.missingCount} de ${warning.totalActiveCount} archivos activos en «${warning.planName}». Esto ocurre si restauraste solo una parte tras formatear o eliminaste una carpeta grande.',
+                    ? 'No se encontró ningún archivo local en las carpetas de «${warning.planName}» (faltan los ${warning.totalActiveCount} archivos activos). Esto ocurre si acabas de formatear, aún no has restaurado, renombraste la carpeta o el disco está desconectado.'
+                    : 'Faltan ${warning.missingCount} de ${warning.totalActiveCount} archivos activos en «${warning.planName}». Esto ocurre si restauraste solo una parte tras formatear, renombraste una carpeta o eliminaste muchos archivos.',
                 style: t.bodySmall?.copyWith(color: scheme.onSurface),
               ),
               const SizedBox(height: 14),
@@ -1162,6 +1162,7 @@ class _BackupsScreenState extends State<BackupsScreen> {
           onUnlockPlan: (plan) async {
             await _ensurePlanUnlockedIfNeeded(plan);
           },
+          onEditPlan: (plan) => _openPlanEditorDialog(existing: plan),
         ),
         const SizedBox(height: 12),
         _buildStatsRow(
@@ -1290,6 +1291,75 @@ class _BackupsScreenState extends State<BackupsScreen> {
               );
             },
           ),
+        ],
+        if (bm.pendingMissingFilesWarnings.isNotEmpty) ...[
+          for (final w in bm.pendingMissingFilesWarnings)
+            Builder(
+              builder: (context) {
+                final plan = bm.planById(w.planId);
+                return Container(
+                  key: Key('backup_shield_banner_${w.planId}'),
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(14),
+                  margin: const EdgeInsets.only(bottom: 12),
+                  decoration: BoxDecoration(
+                    color: cucuBeak.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: cucuBeak.withValues(alpha: 0.45)),
+                  ),
+                  child: Wrap(
+                    spacing: 12,
+                    runSpacing: 10,
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.shield_outlined, color: cucuBeak, size: 22),
+                          const SizedBox(width: 10),
+                          Flexible(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Escudo de seguridad · ${w.planName}',
+                                  style: t.labelLarge?.copyWith(fontWeight: FontWeight.w700),
+                                ),
+                                Text(
+                                  'Faltan ${w.missingCount} de ${w.totalActiveCount} archivos activos. '
+                                  'Las copias automáticas de este plan están en pausa para no repetir avisos hasta que edites las carpetas o confirmes cómo proceder.',
+                                  style: t.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (plan != null)
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: [
+                            OutlinedButton.icon(
+                              onPressed: bm.isRunning
+                                  ? null
+                                  : () => _openPlanEditorDialog(existing: plan),
+                              icon: const Icon(Icons.edit_outlined, size: 17),
+                              label: const Text('Editar plan'),
+                            ),
+                            FilledButton.tonalIcon(
+                              onPressed: bm.isRunning ? null : () => _runBackupForPlan(plan),
+                              icon: const Icon(Icons.shield_rounded, size: 17),
+                              label: const Text('Resolver ahora'),
+                            ),
+                          ],
+                        ),
+                    ],
+                  ),
+                );
+              },
+            ),
         ],
         if (bm.activePlans.isEmpty)
           SectionCard(

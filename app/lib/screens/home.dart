@@ -228,8 +228,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           backendProvider: () => s.activeDriveBackend,
           onLog: s.logExternal,
           onBackgroundCleanupCompleted: () => unawaited(s.refreshDriveQuota()),
-          onScheduledBackupFailed: (plan, err) =>
-              unawaited(s.notifyBackupFailure(plan.name, '$err')),
+          onScheduledBackupFailed: (plan, err) {
+            if (err is BackupMissingFilesWarning) {
+              unawaited(
+                s.notifyBackupShieldWarning(
+                  plan.name,
+                  missingCount: err.missingCount,
+                  totalActiveCount: err.totalActiveCount,
+                ),
+              );
+            } else {
+              unawaited(s.notifyBackupFailure(plan.name, '$err'));
+            }
+          },
         );
       }
       if (widget.virtualDrive == null) {

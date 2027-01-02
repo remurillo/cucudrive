@@ -112,9 +112,15 @@ class BackupManager extends ChangeNotifier {
   final Map<String, String> _sftpSessionPassphrases = {};
   final Set<String> _rememberedSftpSecrets = {};
   final Set<String> _loggedLockedPlanIds = {};
+  final Map<String, BackupMissingFilesWarning> _pendingMissingFilesWarnings = {};
+  final Map<String, DateTime> _scheduledRetryNotBefore = {};
+  final Map<String, int> _scheduledConsecutiveFailures = {};
+  final Map<String, String> _lastScheduledFailureSignature = {};
+  final Map<String, DateTime> _lastScheduledFailureNotifiedAt = {};
   final Random _rng = Random.secure();
 
   static const int _maxStoredEvents = 200;
+  static const Duration _scheduledRepeatNotificationCooldown = Duration(hours: 12);
 
   bool _initialized = false;
   bool _isRunning = false;
@@ -1057,11 +1063,50 @@ class BackupManager extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Planes detenidos por el escudo de seguridad (faltan muchos archivos activos) a la espera
+  /// de confirmación del usuario o corrección de las rutas origen.
+  List<BackupMissingFilesWarning> get pendingMissingFilesWarnings =>
+      List.unmodifiable(_pendingMissingFilesWarnings.values);
+
+  BackupMissingFilesWarning? pendingMissingFilesWarningFor(String planId) =>
+      _pendingMissingFilesWarnings[planId];
+
+  /// Limpia manualmente el estado de bloqueo/backoff del planificador para un plan concreto.
+  void clearScheduledFailureState(String planId) {
+    if (_clearScheduledFailureState(planId)) {
+      unawaited(_saveConfig());
+      notifyListeners();
+    }
+  }
+
+  bool _clearScheduledFailureState(String planId) {
+    var changed = false;
+    if (_pendingMissingFilesWarnings.remove(planId) != null) changed = true;
+    if (_scheduledRetryNotBefore.remove(planId) != null) changed = true;
+    if (_scheduledConsecutiveFailures.remove(planId) != null) changed = true;
+    if (_lastScheduledFailureSignature.remove(planId) != null) changed = true;
+    if (_lastScheduledFailureNotifiedAt.remove(planId) != null) changed = true;
+    return changed;
+  }
+
+  static Duration _scheduledRetryBackoffFor(int consecutiveFailures) {
+    return switch (consecutiveFailures) {
+      <= 1 => const Duration(minutes: 30),
+      2 => const Duration(hours: 1),
+      3 => const Duration(hours: 2),
+      _ => const Duration(hours: 6),
+    };
+  }
+
   /// Reanuda un plan de backup previamente pausado.
   Future<void> resumePlan(String planId) async {
     final idx = _plans.indexWhere((p) => p.id == planId);
     if (idx < 0) return;
-    if (!_plans[idx].paused && _plans[idx].pausedUntil == null) return;
+    final clearedFailure = _clearScheduledFailureState(planId);
+    if (!_plans[idx].paused && _plans[idx].pausedUntil == null) {
+      if (clearedFailure) notifyListeners();
+      return;
+    }
     _plans[idx] = _plans[idx].copyWith(
       paused: false,
       clearPausedUntil: true,
@@ -1095,6 +1140,9 @@ class BackupManager extends ChangeNotifier {
     for (final plan in List<BackupPlan>.from(_plans)) {
       if (plan.isRetired || !plan.enabled) continue;
       if (plan.isPausedAt(now)) continue;
+      if (_pendingMissingFilesWarnings.containsKey(plan.id)) continue;
+      final retryNotBefore = _scheduledRetryNotBefore[plan.id];
+      if (retryNotBefore != null && now.isBefore(retryNotBefore)) continue;
       final interval = plan.schedule.interval;
       if (interval == null) continue;
       final due = plan.lastRunAt == null || now.difference(plan.lastRunAt!) >= interval;
@@ -1121,9 +1169,40 @@ class BackupManager extends ChangeNotifier {
       }
       try {
         await runBackup(plan.id);
+      } on BackupMissingFilesWarning catch (w) {
+        // runBackup ya registró el evento de aviso y marcó _pendingMissingFilesWarnings[plan.id].
+        // Notificamos una única vez y detenemos reintentos automáticos cada 10 min hasta que el
+        // usuario confirme cómo proceder o actualice las carpetas del plan.
+        _log(
+          '[BACKUP SCHEDULER] Plan «${plan.name}» detenido por escudo de seguridad '
+          '(faltan ${w.missingCount} de ${w.totalActiveCount} archivos activos). '
+          'Copias automáticas en espera de confirmación del usuario.',
+        );
+        final sig = 'missing:${w.missingCount}/${w.totalActiveCount}';
+        if (_lastScheduledFailureSignature[plan.id] != sig) {
+          _lastScheduledFailureSignature[plan.id] = sig;
+          _lastScheduledFailureNotifiedAt[plan.id] = now;
+          onScheduledBackupFailed?.call(plan, w);
+        }
       } catch (e) {
-        _log('[BACKUP SCHEDULER] Error ejecutando plan ${plan.name}: $e');
-        onScheduledBackupFailed?.call(plan, e);
+        final failures = (_scheduledConsecutiveFailures[plan.id] ?? 0) + 1;
+        _scheduledConsecutiveFailures[plan.id] = failures;
+        final backoff = _scheduledRetryBackoffFor(failures);
+        _scheduledRetryNotBefore[plan.id] = now.add(backoff);
+        _log(
+          '[BACKUP SCHEDULER] Error ejecutando plan ${plan.name} '
+          '(intento #$failures, próximo reintento en ${backoff.inMinutes} min): $e',
+        );
+        final sig = 'err:$e';
+        final lastNotified = _lastScheduledFailureNotifiedAt[plan.id];
+        final shouldNotify = _lastScheduledFailureSignature[plan.id] != sig ||
+            lastNotified == null ||
+            now.difference(lastNotified) >= _scheduledRepeatNotificationCooldown;
+        if (shouldNotify) {
+          _lastScheduledFailureSignature[plan.id] = sig;
+          _lastScheduledFailureNotifiedAt[plan.id] = now;
+          onScheduledBackupFailed?.call(plan, e);
+        }
       }
     }
 
@@ -1211,8 +1290,62 @@ class BackupManager extends ChangeNotifier {
           (raw['events'] as List<dynamic>? ?? const [])
               .map((e) => BackupExecutionEvent.fromJson(e as Map<String, dynamic>)),
         );
+      _pendingMissingFilesWarnings.clear();
+      if (raw.containsKey('pendingMissingFilesWarnings')) {
+        final activeIds = _plans.where((p) => !p.isRetired).map((p) => p.id).toSet();
+        for (final item in (raw['pendingMissingFilesWarnings'] as List<dynamic>? ?? const [])) {
+          final w = BackupMissingFilesWarning.fromJson(item as Map<String, dynamic>);
+          if (w.planId.isNotEmpty && activeIds.contains(w.planId)) {
+            _pendingMissingFilesWarnings[w.planId] = w;
+          }
+        }
+      } else {
+        _hydratePendingMissingFilesWarningsFromEvents();
+      }
     } catch (e) {
       _log('[BACKUP] Error cargando backups_config.json: $e');
+    }
+  }
+
+  static final RegExp _shieldSummaryRe = RegExp(
+    r'Detenido por seguridad: faltan (\d+) de (\d+) archivos activos',
+  );
+
+  /// Reconstruye avisos pendientes del escudo al actualizar desde versiones anteriores
+  /// que aún no persistían `pendingMissingFilesWarnings` en `backups_config.json`.
+  void _hydratePendingMissingFilesWarningsFromEvents() {
+    for (final plan in _plans) {
+      if (plan.isRetired || !plan.enabled) continue;
+      if (_pendingMissingFilesWarnings.containsKey(plan.id)) continue;
+      final latestBackupEvent = _events
+          .where(
+            (e) =>
+                e.planId == plan.id &&
+                (e.kind == BackupEventKind.backupFull ||
+                    e.kind == BackupEventKind.backupIncremental),
+          )
+          .firstOrNull;
+      if (latestBackupEvent == null) continue;
+      if (latestBackupEvent.status != BackupEventStatus.warning) continue;
+      if (plan.lastRunAt != null &&
+          !latestBackupEvent.startedAt.toUtc().isAfter(plan.lastRunAt!.toUtc())) {
+        continue;
+      }
+      final match = _shieldSummaryRe.firstMatch(latestBackupEvent.summary);
+      if (match == null) continue;
+      final missing = int.tryParse(match.group(1) ?? '');
+      final total = int.tryParse(match.group(2) ?? '');
+      if (missing == null || total == null || missing <= 0 || total <= 0) continue;
+      final pol = policyById(plan.retentionPolicyId);
+      _pendingMissingFilesWarnings[plan.id] = BackupMissingFilesWarning(
+        planId: plan.id,
+        planName: plan.name,
+        missingCount: missing,
+        totalActiveCount: total,
+        allSourcesEmpty: missing >= total,
+        policyName: pol.name,
+        retainOnlyDays: pol.retainOnlyDays,
+      );
     }
   }
 
@@ -1226,6 +1359,8 @@ class BackupManager extends ChangeNotifier {
       'customPolicies': _customPolicies.map((p) => p.toJson()).toList(),
       'plans': _plans.map((p) => p.toJson()).toList(),
       'events': _events.map((e) => e.toJson()).toList(),
+      'pendingMissingFilesWarnings':
+          _pendingMissingFilesWarnings.values.map((w) => w.toJson()).toList(),
     });
     final tmp = File('${_configFile.path}.tmp');
     tmp.writeAsStringSync(payload, flush: true);
@@ -2186,6 +2321,7 @@ class BackupManager extends ChangeNotifier {
       );
     }
     _journal.syncPlanConfig(normalized);
+    _clearScheduledFailureState(normalized.id);
     await _saveConfig();
     final backend = backendProvider();
     if (backend != null && normalized.lastSnapshotId != null) {
@@ -2251,6 +2387,7 @@ class BackupManager extends ChangeNotifier {
       }
 
       _journal.removePlan(planId);
+      _clearScheduledFailureState(planId);
       _loggedLockedPlanIds.remove(planId);
       _loggedLockedPlanIds.remove('sftp:$planId');
       _loggedLockedPlanIds.remove('retired:$planId');
@@ -2330,6 +2467,7 @@ class BackupManager extends ChangeNotifier {
       lastStatus: 'Reactivado desde histórico (modo Manual)',
     );
     _plans[idx] = reactivated;
+    _clearScheduledFailureState(planId);
     _loggedLockedPlanIds.remove('retired:$planId');
     _journal.syncPlanConfig(reactivated);
     await _saveConfig();
@@ -2368,6 +2506,7 @@ class BackupManager extends ChangeNotifier {
     }
 
     _plans.removeWhere((p) => p.id == planId);
+    _clearScheduledFailureState(planId);
     _journal.removePlan(planId);
     _versionIndexes.remove(planId);
     _snapshotFoldersCache.removeWhere((k, _) => k.startsWith('$planId:'));
@@ -4891,6 +5030,7 @@ class BackupManager extends ChangeNotifier {
               '${isFull ? 'Full inicial' : (usedJournalFastPath ? 'Incremental (Diario)' : 'Incremental')} · $totalFilesInSnapshot archivos$warningSuffix',
           clearLastError: true,
         );
+        _clearScheduledFailureState(planId);
         await _saveConfig();
         await _waitIfPaused(audit);
         await _uploadPlanManifest(_plans[idx], backend);
@@ -5060,6 +5200,7 @@ class BackupManager extends ChangeNotifier {
       );
       rethrow;
     } on BackupMissingFilesWarning catch (w) {
+      _pendingMissingFilesWarnings[planId] = w;
       audit.add(
         AuditEntryAction.warning,
         'Escudo de seguridad activado: faltan ${w.missingCount} de ${w.totalActiveCount} archivos activos.',
@@ -6540,7 +6681,18 @@ class BackupManager extends ChangeNotifier {
         }
       }
 
-      // 2. Error en última ejecución
+      // 2. Escudo de seguridad detenido / Error en última ejecución
+      final pendingShield = _pendingMissingFilesWarnings[plan.id];
+      if (pendingShield != null) {
+        raiseLevel(BackupHealthLevel.warning);
+        issues.add(
+          'Escudo de seguridad activado: faltan ${pendingShield.missingCount} de '
+          '${pendingShield.totalActiveCount} archivos activos (copias automáticas en pausa).',
+        );
+        recommendations.add(
+          'Edita las carpetas del plan si renombraste alguna o ejecuta el backup manualmente para confirmar.',
+        );
+      }
       if (plan.lastError != null && plan.lastError!.trim().isNotEmpty) {
         raiseLevel(BackupHealthLevel.critical);
         issues.add('La última copia falló: ${plan.lastError}');

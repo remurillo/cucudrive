@@ -386,6 +386,24 @@ class AppState extends ChangeNotifier {
     );
   }
 
+  /// Envía notificación nativa del escritorio cuando un backup programado se detiene
+  /// por el escudo de seguridad (muchos archivos activos ausentes).
+  Future<void> notifyBackupShieldWarning(
+    String planName, {
+    required int missingCount,
+    required int totalActiveCount,
+  }) async {
+    if (!_notifyDesktopEnabled || (!_notifyBackupFailures && !_notifyMassDeleteShield)) {
+      return;
+    }
+    await _emitDesktopNotification(
+      title: 'CucuDrive · Escudo de seguridad en «$planName»',
+      body:
+          'Faltan $missingCount de $totalActiveCount archivos activos. Copias automáticas en pausa hasta revisar carpetas o confirmar.',
+      urgency: 'critical',
+    );
+  }
+
   /// Envía una notificación de prueba inmediata desde Ajustes.
   Future<void> sendTestDesktopNotification() async {
     await _emitDesktopNotification(

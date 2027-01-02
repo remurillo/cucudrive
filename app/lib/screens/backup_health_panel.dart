@@ -15,6 +15,7 @@ class BackupHealthPanel extends StatefulWidget {
     required this.onVerifyPlan,
     required this.onResumePlan,
     required this.onUnlockPlan,
+    this.onEditPlan,
   });
 
   final BackupManager backupManager;
@@ -22,6 +23,7 @@ class BackupHealthPanel extends StatefulWidget {
   final ValueChanged<BackupPlan> onVerifyPlan;
   final ValueChanged<BackupPlan> onResumePlan;
   final ValueChanged<BackupPlan> onUnlockPlan;
+  final ValueChanged<BackupPlan>? onEditPlan;
 
   @override
   State<BackupHealthPanel> createState() => _BackupHealthPanelState();
@@ -273,38 +275,60 @@ class _BackupHealthPanelState extends State<BackupHealthPanel> {
             ),
           ),
           const SizedBox(width: 8),
-          Wrap(
-            spacing: 6,
-            children: [
-              if (st.isLocked)
-                FilledButton.tonalIcon(
-                  onPressed: bm.isRunning ? null : () => widget.onUnlockPlan(st.plan),
-                  icon: const Icon(Icons.lock_open_rounded, size: 15),
-                  label: const Text('Desbloquear'),
-                  style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
-                )
-              else if (st.isPaused)
-                FilledButton.tonalIcon(
-                  onPressed: bm.isRunning ? null : () => widget.onResumePlan(st.plan),
-                  icon: const Icon(Icons.play_arrow_rounded, size: 15),
-                  label: const Text('Reanudar'),
-                  style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
-                )
-              else if (st.neverRun || st.isOverdue || st.plan.lastError != null)
-                FilledButton.tonalIcon(
-                  onPressed: bm.isRunning ? null : () => widget.onRunPlan(st.plan),
-                  icon: const Icon(Icons.backup_rounded, size: 15),
-                  label: const Text('Ejecutar'),
-                  style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
-                ),
-              if (st.snapshotsCount > 0)
-                OutlinedButton.icon(
-                  onPressed: bm.isRunning ? null : () => widget.onVerifyPlan(st.plan),
-                  icon: const Icon(Icons.verified_outlined, size: 15),
-                  label: const Text('Verificar'),
-                  style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
-                ),
-            ],
+          Builder(
+            builder: (context) {
+              final hasPendingShield = bm.pendingMissingFilesWarningFor(st.plan.id) != null;
+              final showEdit =
+                  widget.onEditPlan != null && (hasPendingShield || st.missingSources.isNotEmpty);
+              return Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  if (showEdit)
+                    OutlinedButton.icon(
+                      onPressed: bm.isRunning ? null : () => widget.onEditPlan!(st.plan),
+                      icon: const Icon(Icons.edit_outlined, size: 15),
+                      label: const Text('Editar plan'),
+                      style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+                    ),
+                  if (st.isLocked)
+                    FilledButton.tonalIcon(
+                      onPressed: bm.isRunning ? null : () => widget.onUnlockPlan(st.plan),
+                      icon: const Icon(Icons.lock_open_rounded, size: 15),
+                      label: const Text('Desbloquear'),
+                      style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+                    )
+                  else if (st.isPaused)
+                    FilledButton.tonalIcon(
+                      onPressed: bm.isRunning ? null : () => widget.onResumePlan(st.plan),
+                      icon: const Icon(Icons.play_arrow_rounded, size: 15),
+                      label: const Text('Reanudar'),
+                      style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+                    )
+                  else if (hasPendingShield)
+                    FilledButton.tonalIcon(
+                      onPressed: bm.isRunning ? null : () => widget.onRunPlan(st.plan),
+                      icon: const Icon(Icons.shield_rounded, size: 15),
+                      label: const Text('Resolver'),
+                      style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+                    )
+                  else if (st.neverRun || st.isOverdue || st.plan.lastError != null)
+                    FilledButton.tonalIcon(
+                      onPressed: bm.isRunning ? null : () => widget.onRunPlan(st.plan),
+                      icon: const Icon(Icons.backup_rounded, size: 15),
+                      label: const Text('Ejecutar'),
+                      style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+                    ),
+                  if (st.snapshotsCount > 0)
+                    OutlinedButton.icon(
+                      onPressed: bm.isRunning ? null : () => widget.onVerifyPlan(st.plan),
+                      icon: const Icon(Icons.verified_outlined, size: 15),
+                      label: const Text('Verificar'),
+                      style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+                    ),
+                ],
+              );
+            },
           ),
         ],
       ),

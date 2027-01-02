@@ -1967,6 +1967,196 @@ void main() {
       await tempRoot.delete(recursive: true);
     }
   });
+
+  test('Planificador no repite notificaciones ni eventos cada 10 min tras BackupMissingFilesWarning al renombrar carpeta',
+      () async {
+    final tempRoot = await Directory.systemTemp.createTemp('cucu_backup_shield_no_spam_');
+    try {
+      final supportDir = Directory(p.join(tempRoot.path, 'support'));
+      final folderA = Directory(p.join(tempRoot.path, 'CarpetaA'));
+      final folderB = Directory(p.join(tempRoot.path, 'CarpetaB'));
+      await folderA.create(recursive: true);
+      await folderB.create(recursive: true);
+      for (var i = 0; i < 8; i++) {
+        await File(p.join(folderA.path, 'doc_$i.txt')).writeAsString('contenido A $i');
+      }
+      await File(p.join(folderB.path, 'keep.txt')).writeAsString('contenido B');
+
+      final backend = SimulatedDriveBackend(
+        cloudStorageDir: Directory(p.join(tempRoot.path, 'cloud')),
+      );
+
+      final notifications = <(String planName, Object error)>[];
+      final bm = BackupManager(
+        supportDir: supportDir,
+        backendProvider: () => backend,
+        hostNameOverride: 'pc-shield-nospam',
+        onScheduledBackupFailed: (plan, err) => notifications.add((plan.name, err)),
+      );
+      await bm.init(enableScheduler: false);
+
+      final plan = await bm.createPlan(
+        name: 'Documentos',
+        sourcePaths: [folderA.path, folderB.path],
+        schedule: BackupSchedule.hourly,
+      );
+
+      // 1. Copia inicial exitosa (9 archivos activos)
+      final t0 = DateTime.utc(2027, 1, 2, 8, 0);
+      await bm.runBackup(plan.id, timestampOverride: t0);
+      expect(bm.catalogForPlan(plan.id)?.snapshots.length, equals(1));
+      final eventsAfterFull = bm.events.length;
+
+      // 2. El usuario renombra CarpetaA -> faltan 8 de 9 archivos activos
+      final renamedA = await folderA.rename(p.join(tempRoot.path, 'CarpetaA_renombrada'));
+
+      // 3. Primera comprobación vencida -> dispara escudo UNA sola vez
+      final tDue = t0.add(const Duration(hours: 2));
+      await bm.checkScheduledBackups(nowOverride: tDue);
+
+      expect(notifications.length, equals(1));
+      expect(notifications.single.$2, isA<BackupMissingFilesWarning>());
+      final warn = notifications.single.$2 as BackupMissingFilesWarning;
+      expect(warn.missingCount, equals(8));
+      expect(warn.totalActiveCount, equals(9));
+      expect(bm.pendingMissingFilesWarnings.length, equals(1));
+      expect(bm.pendingMissingFilesWarningFor(plan.id), isNotNull);
+      expect(bm.events.length, equals(eventsAfterFull + 1));
+      expect(bm.unreviewedWarningCount, equals(1));
+
+      // 4. Simular 6 ticks del temporizador (cada 10 minutos, durante 1 hora)
+      //    NO debe volver a notificar, NO debe añadir más eventos ni re-ejecutar
+      for (var tick = 1; tick <= 6; tick++) {
+        await bm.checkScheduledBackups(nowOverride: tDue.add(Duration(minutes: 10 * tick)));
+      }
+      expect(notifications.length, equals(1));
+      expect(bm.events.length, equals(eventsAfterFull + 1));
+      expect(bm.unreviewedWarningCount, equals(1));
+
+      // 5. Salud del plan refleja el aviso pendiente del escudo
+      final health = bm.computeHealthReport(now: tDue.add(const Duration(minutes: 30)));
+      expect(
+        health.planStatuses.single.issues.any((i) => i.contains('Escudo de seguridad activado')),
+        isTrue,
+      );
+
+      // 5b. Tras reiniciar BackupManager, el estado del escudo persiste y sigue sin spamear
+      bm.dispose();
+      final bmRestarted = BackupManager(
+        supportDir: supportDir,
+        backendProvider: () => backend,
+        hostNameOverride: 'pc-shield-nospam',
+        onScheduledBackupFailed: (plan, err) => notifications.add((plan.name, err)),
+      );
+      await bmRestarted.init(enableScheduler: false);
+      expect(bmRestarted.pendingMissingFilesWarningFor(plan.id)?.missingCount, equals(8));
+      await bmRestarted.checkScheduledBackups(nowOverride: tDue.add(const Duration(hours: 2)));
+      expect(notifications.length, equals(1));
+      bmRestarted.dispose();
+
+      // 5c. Al actualizar desde un backups_config.json antiguo (sin campo pendingMissingFilesWarnings),
+      //     reconstruye inmediatamente el aviso del escudo desde el último evento de seguridad
+      final cfgFile = File(p.join(supportDir.path, 'backups_config.json'));
+      final rawCfg = jsonDecode(await cfgFile.readAsString()) as Map<String, dynamic>;
+      rawCfg.remove('pendingMissingFilesWarnings');
+      await cfgFile.writeAsString(jsonEncode(rawCfg));
+
+      final bmUpgraded = BackupManager(
+        supportDir: supportDir,
+        backendProvider: () => backend,
+        hostNameOverride: 'pc-shield-nospam',
+        onScheduledBackupFailed: (plan, err) => notifications.add((plan.name, err)),
+      );
+      await bmUpgraded.init(enableScheduler: false);
+      expect(bmUpgraded.pendingMissingFilesWarningFor(plan.id)?.missingCount, equals(8));
+      expect(bmUpgraded.pendingMissingFilesWarningFor(plan.id)?.totalActiveCount, equals(9));
+      expect(
+        bmUpgraded
+            .computeHealthReport(now: tDue.add(const Duration(hours: 2)))
+            .planStatuses
+            .single
+            .issues
+            .any((i) => i.contains('Escudo de seguridad activado')),
+        isTrue,
+      );
+
+      // 6. Al actualizar el plan con la carpeta renombrada y resolver manualmente,
+      //    se limpia el estado pendiente y las copias vuelven a funcionar normalmente.
+      await bmUpgraded.updatePlan(
+        bmUpgraded.planById(plan.id)!.copyWith(sourcePaths: [renamedA.path, folderB.path]),
+      );
+      expect(bmUpgraded.pendingMissingFilesWarnings, isEmpty);
+
+      await bmUpgraded.runBackup(
+        plan.id,
+        timestampOverride: tDue.add(const Duration(hours: 2)),
+        missingFilesBehavior: MissingFilesBehavior.deactivateMissing,
+      );
+      expect(bmUpgraded.pendingMissingFilesWarnings, isEmpty);
+      expect(bmUpgraded.catalogForPlan(plan.id)?.snapshots.length, equals(2));
+
+      bmUpgraded.dispose();
+    } finally {
+      await tempRoot.delete(recursive: true);
+    }
+  });
+
+  test('Planificador aplica backoff y deduplica notificaciones ante errores persistentes', () async {
+    final tempRoot = await Directory.systemTemp.createTemp('cucu_backup_sched_backoff_');
+    try {
+      final supportDir = Directory(p.join(tempRoot.path, 'support'));
+      final sourceDir = Directory(p.join(tempRoot.path, 'Datos'));
+      await sourceDir.create(recursive: true);
+      await File(p.join(sourceDir.path, 'a.txt')).writeAsString('contenido backoff');
+
+      final backend = _FailingPackBackend(
+        cloudStorageDir: Directory(p.join(tempRoot.path, 'cloud')),
+        failOnPackUploadNumber: 1,
+      );
+
+      final notifications = <(String planName, Object error)>[];
+      final bm = BackupManager(
+        supportDir: supportDir,
+        backendProvider: () => backend,
+        hostNameOverride: 'pc-backoff',
+        onScheduledBackupFailed: (plan, err) => notifications.add((plan.name, err)),
+      );
+      await bm.init(enableScheduler: false);
+
+      await bm.createPlan(
+        name: 'Plan Red',
+        sourcePaths: [sourceDir.path],
+        schedule: BackupSchedule.hourly,
+      );
+
+      final t0 = DateTime.utc(2027, 1, 2, 10, 0);
+      // 1. Primer intento programado falla -> 1 notificación, 1 evento de error
+      await bm.checkScheduledBackups(nowOverride: t0);
+      expect(notifications.length, equals(1));
+      expect(bm.events.length, equals(1));
+
+      // 2. A los 10 y 20 minutos -> respetando backoff de 30 min, no reintenta ni notifica
+      await bm.checkScheduledBackups(nowOverride: t0.add(const Duration(minutes: 10)));
+      await bm.checkScheduledBackups(nowOverride: t0.add(const Duration(minutes: 20)));
+      expect(notifications.length, equals(1));
+      expect(bm.events.length, equals(1));
+
+      // 3. A los 31 minutos -> reintenta una vez, vuelve a fallar con el mismo error:
+      //    registra el reintento en eventos pero NO spamea otra notificación de escritorio
+      await bm.checkScheduledBackups(nowOverride: t0.add(const Duration(minutes: 31)));
+      expect(bm.events.length, equals(2));
+      expect(notifications.length, equals(1));
+
+      // 4. Si se resuelve el problema y pasa el siguiente backoff (1 h), se completa con éxito
+      backend.failOnPackUploadNumber = null;
+      await bm.checkScheduledBackups(nowOverride: t0.add(const Duration(hours: 2)));
+      expect(bm.events.first.status, equals(BackupEventStatus.success));
+
+      bm.dispose();
+    } finally {
+      await tempRoot.delete(recursive: true);
+    }
+  });
 }
 
 class _FailingPackBackend extends SimulatedDriveBackend {
